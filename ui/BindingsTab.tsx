@@ -205,6 +205,38 @@ export function BindingsTab({
   const [previewHostId, setPreviewHostId] = useState("");
   const [previewLoading, setPreviewLoading] = useState(false);
   const [preview, setPreview] = useState<ResolvePreviewResult | null>(null);
+  const [scopeSuggestions, setScopeSuggestions] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (!modalOpen || form.disable || form.scopesMode !== "override" || !form.library) {
+      setScopeSuggestions([]);
+      return;
+    }
+    let active = true;
+    void rpc
+      .call("skills_catalog", { libraryId: form.library, scopes: null })
+      .then((res) => {
+        if (!active) return;
+        setScopeSuggestions(res.scopePrefixes);
+      })
+      .catch(() => {
+        if (!active) return;
+        setScopeSuggestions([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [rpc, modalOpen, form.disable, form.scopesMode, form.library]);
+
+  function toggleSuggestedScope(prefix: string) {
+    setForm((prev) => {
+      const current = parseTokenList(prev.scopesText);
+      const next = current.includes(prefix)
+        ? current.filter((item) => item !== prefix)
+        : [...current, prefix];
+      return { ...prev, scopesText: next.join(", ") };
+    });
+  }
 
   function openNewBinding(targetKind: "project" | "thread", presetTargetId = "", append = false) {
     const next = makeDefaultForm(libraries[0]?.id ?? "");
@@ -870,6 +902,27 @@ export function BindingsTab({
                   </label>
                 ) : null}
               </div>
+
+              {form.scopesMode === "override" && scopeSuggestions.length > 0 ? (
+                <div className="sc-field">
+                  <span className="sc-xs">Available scope prefixes in {form.library}</span>
+                  <div className="sc-outline-chips">
+                    {scopeSuggestions.map((prefix) => {
+                      const active = parseTokenList(form.scopesText).includes(prefix);
+                      return (
+                        <button
+                          key={prefix}
+                          type="button"
+                          className={active ? "sc-chip sc-chip-active" : "sc-chip"}
+                          onClick={() => toggleSuggestedScope(prefix)}
+                        >
+                          <span className="sc-mono">{prefix}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
 
               <div className="sc-grid-2">
                 <div className="sc-field">

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   experimental_Icon as HostIcon,
@@ -10,10 +10,22 @@ import {
 import {
   skillCribRpc,
   type DiscoveredLibraryDto,
+  type DriftSnapshotDto,
   type LibraryDto,
   type OneShotDto,
+  type SmartDoctorDto,
 } from "../src/rpc-contract.js";
 import { Badge, EmptyCard, ModalDialog, parseTokenList } from "./primitives.js";
+
+function formatRelativeAge(timestampMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 60) return "just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
 
 const MAX_NOTE_CHARS = 300;
 
@@ -74,12 +86,14 @@ function scalarLen(text: string): number {
 
 export function LibrariesTab({
   libraries,
+  driftSnapshots,
   primaryHostId,
   onBrowseLibrary,
   onRefresh,
   isFetching,
 }: {
   libraries: readonly LibraryDto[];
+  driftSnapshots: readonly DriftSnapshotDto[];
   primaryHostId: string | null;
   onBrowseLibrary: (libraryId: string) => void;
   onRefresh: () => void;
@@ -120,6 +134,115 @@ export function LibrariesTab({
 
   const [opRunning, setOpRunning] = useState<string | null>(null);
   const [lastOp, setLastOp] = useState<{ label: string; result: OneShotDto } | null>(null);
+  const [lastDoctor, setLastDoctor] = useState<{ label: string; report: SmartDoctorDto } | null>(
+    null,
+  );
+  const [pruneConfirmOpen, setPruneConfirmOpen] = useState(false);
+  const [expandedDrift, setExpandedDrift] = useState<Record<string, boolean>>({});
+  const [editScopeSuggestions, setEditScopeSuggestions] = useState<string[]>([]);
+
+  const driftByLibraryId = useMemo(() => {
+    const map = new Map<string, DriftSnapshotDto>();
+    for (const snap of driftSnapshots) {
+      map.set(snap.libraryId, snap);
+    }
+    return map;
+  }, [driftSnapshots]);
+
+  const librariesWithSources = useMemo(
+    () => libraries.filter((lib) => Boolean(lib.sourcesPath)),
+    [libraries],
+  );
+
+  useEffect(() => {
+    if (!formOpen || form.mode !== "edit" || !form.id) {
+      setEditScopeSuggestions([]);
+      return;
+    }
+    let active = true;
+    void rpc
+      .call("skills_catalog", { libraryId: form.id, scopes: null })
+      .then((res) => {
+        if (!active) return;
+        setEditScopeSuggestions(res.scopePrefixes);
+      })
+      .catch(() => {
+        if (!active) return;
+        setEditScopeSuggestions([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [rpc, formOpen, form.mode, form.id]);
+
+  function toggleEditScopeSuggestion(prefix: string) {
+    setForm((prev) => {
+      const current = parseTokenList(prev.defaultScopes);
+      const next = current.includes(prefix)
+        ? current.filter((item) => item !== prefix)
+        : [...current, prefix];
+      return { ...prev, defaultScopes: next.join(", ") };
+    });
+  }
+
+  async function runSmartDoctorOp(
+    key: string,
+    label: string,
+    libraryId: string | null,
+    prune = false,
+  ) {
+    setOpRunning(key);
+    try {
+      const report = await rpc.call("ops_doctor_smart", { libraryId, prune });
+      setLastDoctor({ label, report });
+      setLastOp(null);
+      if (report.timedOut) {
+        toast.warning(`${label} timed out after 60s.`);
+      } else if (report.healthy) {
+        toast.success(`${label}: healthy`);
+      } else {
+        toast.warning(`${label}: issues found (exit ${report.exitCode})`);
+      }
+    } catch (error) {
+      experimental_showErrorToast({
+        error,
+        fallbackMessage: `${label} failed`,
+      });
+    } finally {
+      setOpRunning(null);
+    }
+  }
+
+  async function runCheckAllDrift() {
+    setOpRunning("drift:all");
+    try {
+      const res = await rpc.call("drift_check_now", { libraryId: null });
+      const driftedCount = res.checked.filter((s) => s.status === "drift").length;
+      const errorCount = res.checked.filter((s) => s.status === "error").length + res.failed.length;
+      if (res.checked.length === 0 && res.failed.length === 0) {
+        toast.info("No registered libraries have sourcesPath configured.");
+      } else if (errorCount > 0) {
+        const failedDetail =
+          res.failed.length > 0 ? ` (${res.failed.map((f) => f.libraryId).join(", ")} failed)` : "";
+        toast.warning(
+          `Checked ${res.checked.length} library(ies): ${driftedCount} drifted, ${errorCount} error(s)${failedDetail}.`,
+        );
+      } else if (driftedCount > 0) {
+        toast.warning(
+          `Checked ${res.checked.length} library(ies): ${driftedCount} with upstream drift.`,
+        );
+      } else {
+        toast.success(`Checked ${res.checked.length} library(ies): all up-to-date.`);
+      }
+    } catch (error) {
+      experimental_showErrorToast({
+        error,
+        fallbackMessage: "Failed to check upstream drift",
+      });
+    } finally {
+      setOpRunning(null);
+    }
+  }
 
   function openAdd() {
     setForm(emptyForm());
@@ -298,7 +421,8 @@ export function LibrariesTab({
       const result = await fn();
       setLastOp({ label, result });
       if (result.timedOut) {
-        toast.warning(`${label} timed out after 60s — run via \`bb skill-crib\` CLI for longer jobs.`);
+        const limitLabel = result.command === "check" ? "its timeout" : "60s";
+        toast.warning(`${label} timed out after ${limitLabel} — run via \`bb skill-crib\` CLI for longer jobs.`);
       } else if (result.exitCode === 0) {
         toast.success(`${label} completed (exit 0)`);
       } else if (result.status === "drift") {
@@ -340,13 +464,30 @@ export function LibrariesTab({
             type="button"
             className="sc-btn"
             disabled={opRunning !== null}
-            onClick={() =>
-              void runOp("doctor:global", "Global doctor", () =>
-                rpc.call("ops_doctor", { libraryId: null }),
-              )
-            }
+            onClick={() => void runSmartDoctorOp("doctor:global", "Global doctor", null, false)}
           >
             {opRunning === "doctor:global" ? "Running…" : "Global doctor"}
+          </button>
+          <button
+            type="button"
+            className="sc-btn"
+            disabled={opRunning !== null}
+            onClick={() => setPruneConfirmOpen(true)}
+          >
+            {opRunning === "doctor:prune" ? "Pruning…" : "Prune state"}
+          </button>
+          <button
+            type="button"
+            className="sc-btn"
+            disabled={opRunning !== null || librariesWithSources.length === 0}
+            title={
+              librariesWithSources.length > 0
+                ? `Check upstream drift for ${librariesWithSources.length} library(ies) with sources.json`
+                : "Configure sourcesPath on at least one library first"
+            }
+            onClick={() => void runCheckAllDrift()}
+          >
+            {opRunning === "drift:all" ? "Checking…" : "Check all"}
           </button>
           <button
             type="button"
@@ -378,136 +519,299 @@ export function LibrariesTab({
         />
       ) : (
         <div className="sc-stack">
-          {libraries.map((lib) => (
-            <div key={lib.id} className="sc-card">
-              <div className="sc-card-head">
-                <div className="sc-stack" style={{ gap: 4 }}>
-                  <div className="sc-row">
-                    <h3 className="sc-card-title">{lib.id}</h3>
-                    <Badge tone={lib.existsOnDisk ? "ok" : "danger"}>
-                      {lib.existsOnDisk ? "on disk" : "missing"}
-                    </Badge>
-                    <Badge tone={lib.bindingCount > 0 ? "accent" : "neutral"}>
-                      {lib.bindingCount} {lib.bindingCount === 1 ? "binding" : "bindings"}
-                    </Badge>
-                    {lib.defaultExposeSkillRoot ? (
-                      <Badge tone="warn">root default</Badge>
-                    ) : null}
-                    {lib.hostId ? <Badge>{lib.hostId}</Badge> : null}
+          {libraries.map((lib) => {
+            const drift = driftByLibraryId.get(lib.id) ?? null;
+            const driftedSources = drift
+              ? drift.sources.filter((s) => s.status === "drift" || s.status === "not-imported")
+              : [];
+            const isDriftExpanded = Boolean(expandedDrift[lib.id]);
+            return (
+              <div key={lib.id} className="sc-card">
+                <div className="sc-card-head">
+                  <div className="sc-stack" style={{ gap: 4 }}>
+                    <div className="sc-row">
+                      <h3 className="sc-card-title">{lib.id}</h3>
+                      <Badge tone={lib.existsOnDisk ? "ok" : "danger"}>
+                        {lib.existsOnDisk ? "on disk" : "missing"}
+                      </Badge>
+                      <Badge tone={lib.bindingCount > 0 ? "accent" : "neutral"}>
+                        {lib.bindingCount} {lib.bindingCount === 1 ? "binding" : "bindings"}
+                      </Badge>
+                      {lib.defaultExposeSkillRoot ? (
+                        <Badge tone="warn">root default</Badge>
+                      ) : null}
+                      {drift ? (
+                        <Badge
+                          tone={
+                            drift.status === "up-to-date"
+                              ? "ok"
+                              : drift.status === "drift"
+                                ? "warn"
+                                : "danger"
+                          }
+                        >
+                          {drift.status === "up-to-date"
+                            ? `up-to-date · ${formatRelativeAge(drift.checkedAt)}`
+                            : drift.status === "drift"
+                              ? `${driftedSources.length || "?"} drifted · ${formatRelativeAge(drift.checkedAt)}`
+                              : `check error · ${formatRelativeAge(drift.checkedAt)}`}
+                        </Badge>
+                      ) : null}
+                      {lib.hostId ? <Badge>{lib.hostId}</Badge> : null}
+                    </div>
+                    <div className="sc-mono sc-subtle">{lib.path}</div>
+                    {lib.description ? <div className="sc-subtle">{lib.description}</div> : null}
                   </div>
-                  <div className="sc-mono sc-subtle">{lib.path}</div>
-                  {lib.description ? <div className="sc-subtle">{lib.description}</div> : null}
+
+                  <div className="sc-bar-group">
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm"
+                      onClick={() => onBrowseLibrary(lib.id)}
+                    >
+                      Explore
+                    </button>
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm"
+                      onClick={() => openEdit(lib)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm"
+                      disabled={opRunning !== null}
+                      onClick={() =>
+                        void runOp(`index:${lib.id}`, `Index ${lib.id}`, () =>
+                          rpc.call("ops_index", { libraryId: lib.id }),
+                        )
+                      }
+                    >
+                      {opRunning === `index:${lib.id}` ? "Indexing…" : "Index"}
+                    </button>
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm"
+                      disabled={opRunning !== null}
+                      onClick={() =>
+                        void runSmartDoctorOp(`doctor:${lib.id}`, `Doctor ${lib.id}`, lib.id, false)
+                      }
+                    >
+                      {opRunning === `doctor:${lib.id}` ? "Running…" : "Doctor"}
+                    </button>
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm"
+                      disabled={opRunning !== null || !lib.sourcesPath}
+                      title={
+                        lib.sourcesPath
+                          ? `Check drift against ${lib.sourcesPath}`
+                          : "Set sourcesPath on this library to run check"
+                      }
+                      onClick={() =>
+                        void runOp(`check:${lib.id}`, `Check ${lib.id}`, () =>
+                          rpc.call("ops_check", { libraryId: lib.id }),
+                        )
+                      }
+                    >
+                      {opRunning === `check:${lib.id}` ? "Checking…" : "Check"}
+                    </button>
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm sc-btn-danger"
+                      disabled={removeMutation.isPending}
+                      onClick={() => void handleRemove(lib, false)}
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
 
-                <div className="sc-bar-group">
-                  <button
-                    type="button"
-                    className="sc-btn sc-btn-sm"
-                    onClick={() => onBrowseLibrary(lib.id)}
-                  >
-                    Explore
-                  </button>
-                  <button
-                    type="button"
-                    className="sc-btn sc-btn-sm"
-                    onClick={() => openEdit(lib)}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    className="sc-btn sc-btn-sm"
-                    disabled={opRunning !== null}
-                    onClick={() =>
-                      void runOp(`index:${lib.id}`, `Index ${lib.id}`, () =>
-                        rpc.call("ops_index", { libraryId: lib.id }),
-                      )
-                    }
-                  >
-                    {opRunning === `index:${lib.id}` ? "Indexing…" : "Index"}
-                  </button>
-                  <button
-                    type="button"
-                    className="sc-btn sc-btn-sm"
-                    disabled={opRunning !== null}
-                    onClick={() =>
-                      void runOp(`doctor:${lib.id}`, `Doctor ${lib.id}`, () =>
-                        rpc.call("ops_doctor", { libraryId: lib.id }),
-                      )
-                    }
-                  >
-                    {opRunning === `doctor:${lib.id}` ? "Running…" : "Doctor"}
-                  </button>
-                  <button
-                    type="button"
-                    className="sc-btn sc-btn-sm"
-                    disabled={opRunning !== null || !lib.sourcesPath}
-                    title={
-                      lib.sourcesPath
-                        ? `Check drift against ${lib.sourcesPath}`
-                        : "Set sourcesPath on this library to run check"
-                    }
-                    onClick={() =>
-                      void runOp(`check:${lib.id}`, `Check ${lib.id}`, () =>
-                        rpc.call("ops_check", { libraryId: lib.id }),
-                      )
-                    }
-                  >
-                    {opRunning === `check:${lib.id}` ? "Checking…" : "Check"}
-                  </button>
-                  <button
-                    type="button"
-                    className="sc-btn sc-btn-sm sc-btn-danger"
-                    disabled={removeMutation.isPending}
-                    onClick={() => void handleRemove(lib, false)}
-                  >
-                    Remove
-                  </button>
-                </div>
+                {(lib.defaultScopes ||
+                  lib.defaultAliases ||
+                  lib.defaultLexicons.length > 0 ||
+                  lib.defaultInstructionsNote ||
+                  lib.sourcesPath) && (
+                  <div className="sc-kv">
+                    {lib.defaultScopes ? (
+                      <>
+                        <span className="sc-kv-label">Default scopes</span>
+                        <span className="sc-mono">{lib.defaultScopes.join(", ")}</span>
+                      </>
+                    ) : null}
+                    {lib.defaultAliases ? (
+                      <>
+                        <span className="sc-kv-label">Default aliases</span>
+                        <span className="sc-mono">{lib.defaultAliases}</span>
+                      </>
+                    ) : null}
+                    {lib.defaultLexicons.length > 0 ? (
+                      <>
+                        <span className="sc-kv-label">Default lexicons</span>
+                        <span className="sc-mono">{lib.defaultLexicons.join(", ")}</span>
+                      </>
+                    ) : null}
+                    {lib.sourcesPath ? (
+                      <>
+                        <span className="sc-kv-label">Sources</span>
+                        <span className="sc-mono">{lib.sourcesPath}</span>
+                      </>
+                    ) : null}
+                    {lib.defaultInstructionsNote ? (
+                      <>
+                        <span className="sc-kv-label">Default note</span>
+                        <span>{lib.defaultInstructionsNote}</span>
+                      </>
+                    ) : null}
+                  </div>
+                )}
+
+                {drift && (drift.sources.length > 0 || drift.errors.length > 0 || drift.parseError) ? (
+                  <div className="sc-stack" style={{ gap: 6 }}>
+                    <div className="sc-row">
+                      <button
+                        type="button"
+                        className="sc-btn sc-btn-sm sc-btn-ghost"
+                        onClick={() =>
+                          setExpandedDrift((prev) => ({ ...prev, [lib.id]: !prev[lib.id] }))
+                        }
+                      >
+                        {isDriftExpanded
+                          ? `Hide drift details (${drift.sources.length})`
+                          : `Drift details (${drift.sources.length} sources)`}
+                      </button>
+                      <span className="sc-xs">
+                        {drift.durationMs} ms · exit {drift.exitCode}
+                      </span>
+                    </div>
+                    {isDriftExpanded ? (
+                      <div className="sc-stack" style={{ gap: 4 }}>
+                        {drift.parseError ? (
+                          <div className="sc-notice">{drift.parseError}</div>
+                        ) : null}
+                        {drift.errors.map((err, idx) => (
+                          <div key={`err-${idx}`} className="sc-alert">
+                            {err}
+                          </div>
+                        ))}
+                        {drift.sources.map((src) => (
+                          <div key={src.id} className="sc-row" style={{ gap: 8 }}>
+                            <Badge
+                              tone={
+                                src.status === "up-to-date"
+                                  ? "ok"
+                                  : src.status === "drift" || src.status === "not-imported"
+                                    ? "warn"
+                                    : "danger"
+                              }
+                            >
+                              {src.status}
+                            </Badge>
+                            <span className="sc-mono sc-xs">{src.id}</span>
+                            {src.lockedRevision &&
+                            src.remoteRevision &&
+                            src.lockedRevision !== src.remoteRevision ? (
+                              <span className="sc-mono sc-xs">
+                                {src.lockedRevision.slice(0, 8)} → {src.remoteRevision.slice(0, 8)}
+                              </span>
+                            ) : src.lockedRevision ? (
+                              <span className="sc-mono sc-xs">
+                                @{src.lockedRevision.slice(0, 8)}
+                              </span>
+                            ) : null}
+                            {src.detail ? <span className="sc-xs">{src.detail}</span> : null}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
-
-              {(lib.defaultScopes ||
-                lib.defaultAliases ||
-                lib.defaultLexicons.length > 0 ||
-                lib.defaultInstructionsNote ||
-                lib.sourcesPath) && (
-                <div className="sc-kv">
-                  {lib.defaultScopes ? (
-                    <>
-                      <span className="sc-kv-label">Default scopes</span>
-                      <span className="sc-mono">{lib.defaultScopes.join(", ")}</span>
-                    </>
-                  ) : null}
-                  {lib.defaultAliases ? (
-                    <>
-                      <span className="sc-kv-label">Default aliases</span>
-                      <span className="sc-mono">{lib.defaultAliases}</span>
-                    </>
-                  ) : null}
-                  {lib.defaultLexicons.length > 0 ? (
-                    <>
-                      <span className="sc-kv-label">Default lexicons</span>
-                      <span className="sc-mono">{lib.defaultLexicons.join(", ")}</span>
-                    </>
-                  ) : null}
-                  {lib.sourcesPath ? (
-                    <>
-                      <span className="sc-kv-label">Sources</span>
-                      <span className="sc-mono">{lib.sourcesPath}</span>
-                    </>
-                  ) : null}
-                  {lib.defaultInstructionsNote ? (
-                    <>
-                      <span className="sc-kv-label">Default note</span>
-                      <span>{lib.defaultInstructionsNote}</span>
-                    </>
-                  ) : null}
-                </div>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
+
+      {lastDoctor ? (
+        <div className="sc-card">
+          <div className="sc-card-head">
+            <div className="sc-row">
+              <h3 className="sc-card-title">{lastDoctor.label}</h3>
+              <Badge tone={lastDoctor.report.healthy ? "ok" : "danger"}>
+                {lastDoctor.report.healthy ? "healthy" : `unhealthy (exit ${lastDoctor.report.exitCode})`}
+              </Badge>
+              {lastDoctor.report.pruned ? <Badge tone="accent">pruned</Badge> : null}
+              {lastDoctor.report.timedOut ? <Badge tone="danger">timed out</Badge> : null}
+            </div>
+            <button
+              type="button"
+              className="sc-btn sc-btn-sm sc-btn-ghost"
+              onClick={() => setLastDoctor(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+
+          <div className="sc-stack" style={{ gap: 6 }}>
+            {lastDoctor.report.parseError ? (
+              <div className="sc-notice">{lastDoctor.report.parseError}</div>
+            ) : null}
+            {lastDoctor.report.suppressedFalseStaleCount > 0 ? (
+              <div className="sc-xs">
+                Suppressed {lastDoctor.report.suppressedFalseStaleCount} false global index-stale
+                notice(s) verified healthy with each library&apos;s default aliases/lexicons.
+              </div>
+            ) : null}
+            {lastDoctor.report.stateRootFindings.length > 0 ? (
+              <div className="sc-stack" style={{ gap: 4 }}>
+                <span className="sc-label">
+                  {lastDoctor.report.healthy ? "State root notes" : "State root findings"}
+                </span>
+                {lastDoctor.report.stateRootFindings.map((item, idx) => (
+                  <div
+                    key={`sr-${idx}`}
+                    className={lastDoctor.report.healthy ? "sc-notice sc-mono" : "sc-alert sc-mono"}
+                  >
+                    {item}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {lastDoctor.report.stateRootInputErrors.map((err, idx) => (
+              <div key={`srie-${idx}`} className="sc-alert sc-mono">
+                {err}
+              </div>
+            ))}
+            {lastDoctor.report.libraries.map((lr) => (
+              <div key={lr.libraryId} className="sc-stack" style={{ gap: 3 }}>
+                <div className="sc-row">
+                  <strong className="sc-mono">{lr.libraryId}</strong>
+                  <Badge tone={lr.healthy ? "ok" : "danger"}>
+                    {lr.healthy ? "healthy" : `exit ${lr.exitCode}`}
+                  </Badge>
+                </div>
+                {lr.findings.map((f, idx) => (
+                  <div
+                    key={`lf-${idx}`}
+                    className={lr.healthy ? "sc-notice sc-mono" : "sc-alert sc-mono"}
+                  >
+                    {f}
+                  </div>
+                ))}
+                {lr.inputErrors.map((e, idx) => (
+                  <div key={`lie-${idx}`} className="sc-alert sc-mono">
+                    {e}
+                  </div>
+                ))}
+                {lr.parseError ? (
+                  <div className="sc-notice">{lr.parseError}</div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {lastOp ? (
         <div className="sc-card">
@@ -525,7 +829,11 @@ export function LibrariesTab({
               >
                 exit {lastOp.result.exitCode} ({lastOp.result.status})
               </Badge>
-              {lastOp.result.timedOut ? <Badge tone="danger">timed out (60s cap)</Badge> : null}
+              {lastOp.result.timedOut ? (
+                <Badge tone="danger">
+                  {lastOp.result.command === "check" ? "timed out" : "timed out (60s cap)"}
+                </Badge>
+              ) : null}
             </div>
             <button
               type="button"
@@ -579,7 +887,7 @@ export function LibrariesTab({
                 className="sc-input sc-mono"
                 value={form.id}
                 disabled={form.mode === "edit"}
-                placeholder="design-stack"
+                placeholder="my-skills"
                 onChange={(e) => setForm((prev) => ({ ...prev, id: e.target.value }))}
               />
             </label>
@@ -636,6 +944,27 @@ export function LibrariesTab({
               />
             </label>
           </div>
+
+          {form.mode === "edit" && editScopeSuggestions.length > 0 ? (
+            <div className="sc-field">
+              <span className="sc-xs">Available scope prefixes in {form.id}</span>
+              <div className="sc-outline-chips">
+                {editScopeSuggestions.map((prefix) => {
+                  const active = parseTokenList(form.defaultScopes).includes(prefix);
+                  return (
+                    <button
+                      key={prefix}
+                      type="button"
+                      className={active ? "sc-chip sc-chip-active" : "sc-chip"}
+                      onClick={() => toggleEditScopeSuggestion(prefix)}
+                    >
+                      <span className="sc-mono">{prefix}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
 
           <div className="sc-grid-2">
             <label className="sc-field">
@@ -763,6 +1092,40 @@ export function LibrariesTab({
             ))}
           </div>
         )}
+      </ModalDialog>
+
+      {/* Prune state confirmation modal */}
+      <ModalDialog
+        open={pruneConfirmOpen}
+        onOpenChange={setPruneConfirmOpen}
+        title="Prune skill-crib state root?"
+        description="Runs `skill-crib doctor --prune --json` to remove eligible residue (orphaned library state and stale locks) under ~/.skill-crib without touching your skill libraries."
+        footer={
+          <>
+            <button
+              type="button"
+              className="sc-btn"
+              onClick={() => setPruneConfirmOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="sc-btn sc-btn-primary"
+              disabled={opRunning !== null}
+              onClick={() => {
+                setPruneConfirmOpen(false);
+                void runSmartDoctorOp("doctor:prune", "Global doctor --prune", null, true);
+              }}
+            >
+              Prune state
+            </button>
+          </>
+        }
+      >
+        <div className="sc-subtle">
+          Registered libraries that still exist on disk are never pruned.
+        </div>
       </ModalDialog>
 
       {/* Force remove confirmation modal */}

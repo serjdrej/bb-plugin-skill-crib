@@ -8,6 +8,8 @@ import {
   type PluginCliResult,
 } from "@get-bb/plugin-sdk";
 import { ZodError } from "zod";
+import type { DriftMonitor, DriftSnapshot } from "./drift.js";
+import { runSmartDoctor, type SmartDoctorReport } from "./health.js";
 import { buildDynamicInstructions } from "./instructions.js";
 import type { WorkerPool } from "./pool.js";
 import { RPC_TAG_STATE, RPC_TAG_WORKERS } from "./rpc-contract.js";
@@ -42,6 +44,7 @@ import {
 export interface CliDependencies {
   store: ConfigStore;
   pool: WorkerPool;
+  drift: DriftMonitor;
   getSettings: () => PluginRuntimeSettings;
   getPrimaryHostId: () => Promise<string | null>;
   getThreadInfo: (
@@ -378,6 +381,12 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
 
           const { previous, library } = await deps.store.upsertLibrary(record);
           const invalidatedWorkers = previous ? await deps.pool.invalidateLibrary(library.id) : 0;
+          if (
+            previous?.sourcesPath &&
+            (previous.sourcesPath !== library.sourcesPath || previous.path !== library.path)
+          ) {
+            await deps.drift.removeLibrarySnapshot(library.id);
+          }
           deps.onMutate?.({
             tags: invalidatedWorkers > 0 ? [RPC_TAG_STATE, RPC_TAG_WORKERS] : [RPC_TAG_STATE],
             libraryId: library.id,
@@ -431,6 +440,7 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           }
 
           const closedWorkers = await deps.pool.invalidateLibrary(id);
+          await deps.drift.removeLibrarySnapshot(id);
           deps.onMutate?.({
             tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
             libraryId: id,
@@ -1100,7 +1110,6 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           json: { type: "boolean", description: "Emit machine-readable JSON" },
         },
         async run(input, ctx) {
-          const args = ["doctor"];
           const libId = input.positionals.library;
           let lib: LibraryConfig | null = null;
           if (libId) {
@@ -1111,15 +1120,14 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
                 hint: "Run `bb skill-crib library list` to see registered libraries.",
               });
             }
-            args.push(`--library=${lib.path}`);
           } else if (input.options.aliases !== undefined) {
             throw new PluginCliError("--aliases requires a library argument.", {
               code: "invalid_value",
             });
           }
 
-          let aliases: string | null = lib?.defaultAliases ?? null;
-          let lexicons: string[] = lib?.defaultLexicons ?? [];
+          let aliases: string | null | undefined = undefined;
+          let lexicons: string[] | undefined = undefined;
           try {
             if (input.options.aliases !== undefined) {
               aliases = absolutePathSchema.parse(input.options.aliases);
@@ -1131,18 +1139,64 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             wrapValidationError(error);
           }
 
-          if (input.options.prune) args.push("--prune");
-          if (aliases && lib) args.push(`--aliases=${aliases}`);
-          for (const lex of lexicons) args.push(`--lexicon=${lex}`);
+          const report = await runSmartDoctor(
+            {
+              store: deps.store,
+              getSettings: deps.getSettings,
+              runCommand: execCommand,
+            },
+            {
+              libraryId: lib?.id ?? null,
+              prune: Boolean(input.options.prune),
+              aliases,
+              lexicons,
+              signal: ctx.signal,
+              timeoutMs: 60_000,
+            },
+          );
 
-          const invocation = buildSkillCribInvocation(deps.getSettings(), args);
-          const res = await execCommand(invocation, { signal: ctx.signal, timeoutMs: 60_000 });
-          return formatOneShotResult("doctor", res, input.options.json);
+          if (input.options.json) {
+            return reply(true, report, "", report.exitCode);
+          }
+
+          const formatSmartDoctorText = (r: SmartDoctorReport): string => {
+            const out: string[] = [];
+            out.push(
+              `skill-crib doctor (${r.scope}${r.pruned ? ", pruned" : ""}): ${r.healthy ? "healthy" : "unhealthy"}`,
+            );
+            if (r.scope === "global") {
+              if (r.stateRootFindings.length > 0) {
+                out.push("State root findings:");
+                for (const f of r.stateRootFindings) out.push(`  - ${f}`);
+              }
+              if (r.stateRootInputErrors.length > 0) {
+                out.push("State root input errors:");
+                for (const e of r.stateRootInputErrors) out.push(`  - ${e}`);
+              }
+              if (r.suppressedFalseStaleCount > 0) {
+                out.push(
+                  `  (suppressed ${r.suppressedFalseStaleCount} false global index-stale notice(s) verified healthy by per-library doctor)`,
+                );
+              }
+            }
+            for (const lr of r.libraries) {
+              out.push(`Library ${lr.libraryId}: ${lr.healthy ? "healthy" : `unhealthy (exit ${lr.exitCode})`}`);
+              for (const f of lr.findings) out.push(`  - ${f}`);
+              for (const e of lr.inputErrors) out.push(`  - [input] ${e}`);
+              if (lr.parseError) out.push(`  - ${lr.parseError}`);
+            }
+            if (r.parseError && (r.scope === "global" || r.libraries.length === 0)) {
+              out.push(r.parseError);
+            }
+            return out.join("\n");
+          };
+
+          return reply(false, report, formatSmartDoctorText(report), report.exitCode);
         },
       }),
 
       check: cliCommand({
-        summary: "Check upstream source drift for a registered library via `skill-crib check`",
+        summary: "Check upstream source drift for a registered library via `skill-crib check --json`",
         positionals: [{ name: "library", description: "Registered library id", required: true }],
         options: {
           sources: {
@@ -1160,16 +1214,16 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             });
           }
 
-          let sources: string | null = lib.sourcesPath ?? null;
+          let sourcesOverride: string | null = null;
           try {
             if (input.options.sources !== undefined) {
-              sources = absolutePathSchema.parse(input.options.sources);
+              sourcesOverride = absolutePathSchema.parse(input.options.sources);
             }
           } catch (error) {
             wrapValidationError(error);
           }
 
-          if (!sources) {
+          if (!sourcesOverride && !lib.sourcesPath) {
             throw new PluginCliError(
               `No sources.json configured for library ${JSON.stringify(lib.id)}.`,
               {
@@ -1179,10 +1233,171 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             );
           }
 
-          const args = ["check", `--library=${lib.path}`, `--sources=${sources}`];
-          const invocation = buildSkillCribInvocation(deps.getSettings(), args);
-          const res = await execCommand(invocation, { signal: ctx.signal, timeoutMs: 120_000 });
-          return formatOneShotResult("check", res, input.options.json);
+          const outcome = await deps.drift.checkLibrary(lib.id, {
+            sourcesPathOverride: sourcesOverride,
+            notify: false,
+            signal: ctx.signal,
+          });
+          if (input.options.json) {
+            return {
+              exitCode: outcome.raw.exitCode,
+              stdout: JSON.stringify(
+                {
+                  command: "check",
+                  exitCode: outcome.raw.exitCode,
+                  status: outcome.raw.status,
+                  timedOut: outcome.raw.timedOut,
+                  snapshot: outcome.snapshot,
+                  stdout: outcome.raw.stdout,
+                  stderr: outcome.raw.stderr,
+                  stdoutTruncated: outcome.raw.stdoutTruncated,
+                  stderrTruncated: outcome.raw.stderrTruncated,
+                },
+                null,
+                2,
+              ),
+            };
+          }
+
+          const snap = outcome.snapshot;
+          const lines: string[] = [
+            `check ${lib.id}: ${snap.status} (exit ${snap.exitCode}, ${snap.durationMs}ms)`,
+          ];
+          for (const src of snap.sources) {
+            const rev =
+              src.lockedRevision && src.remoteRevision && src.lockedRevision !== src.remoteRevision
+                ? ` ${src.lockedRevision.slice(0, 8)} -> ${src.remoteRevision.slice(0, 8)}`
+                : src.lockedRevision
+                  ? ` @ ${src.lockedRevision.slice(0, 8)}`
+                  : "";
+            lines.push(`  - ${src.status}: ${src.id}${rev}${src.detail ? ` (${src.detail})` : ""}`);
+          }
+          for (const err of snap.errors) lines.push(`  ! ${err}`);
+          if (snap.parseError && snap.sources.length === 0 && outcome.raw.stdout.trim()) {
+            lines.push(outcome.raw.stdout.trim());
+          }
+          return {
+            exitCode: outcome.raw.exitCode,
+            stdout: lines.join("\n"),
+            stderr: outcome.raw.stderr.trimEnd(),
+          };
+        },
+      }),
+
+      drift: cliCommand({
+        summary: "Inspect stored drift monitor snapshots or run checks immediately",
+        positionals: [
+          {
+            name: "library",
+            description: "Optional registered library id",
+            required: false,
+          },
+        ],
+        options: {
+          check: {
+            type: "boolean",
+            description: "Run `skill-crib check --json` immediately instead of reading cached snapshots",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input, ctx) {
+          const settings = deps.getSettings();
+          const libId = input.positionals.library;
+          if (libId && !deps.store.getLibrary(libId)) {
+            throw new PluginCliError(`Unknown library ${JSON.stringify(libId)}.`, {
+              code: "library_not_found",
+              hint: "Run `bb skill-crib library list` to see registered libraries.",
+            });
+          }
+
+          const formatSnapshotLine = (snap: DriftSnapshot): string => {
+            const drifted = snap.sources.filter(
+              (s) => s.status === "drift" || s.status === "not-imported",
+            ).length;
+            const when = new Date(snap.checkedAt).toISOString();
+            const suffix =
+              snap.status === "drift"
+                ? `${drifted}/${snap.sources.length} drifted`
+                : snap.status === "up-to-date"
+                  ? `${snap.sources.length} up-to-date`
+                  : `error (exit ${snap.exitCode})`;
+            return `  - ${snap.libraryId}: ${snap.status} (${suffix}, checked ${when})`;
+          };
+
+          if (input.options.check) {
+            if (libId) {
+              const lib = deps.store.getLibrary(libId)!;
+              if (!lib.sourcesPath) {
+                throw new PluginCliError(
+                  `No sources.json configured for library ${JSON.stringify(lib.id)}.`,
+                  { code: "missing_required" },
+                );
+              }
+              const outcome = await deps.drift.checkLibrary(lib.id, {
+                notify: false,
+                signal: ctx.signal,
+              });
+              const payload = {
+                checked: [outcome.snapshot],
+                skipped: [] as string[],
+                failed: [] as Array<{ libraryId: string; error: string }>,
+              };
+              return reply(
+                input.options.json,
+                payload,
+                `Checked 1 library:\n${formatSnapshotLine(outcome.snapshot)}`,
+                outcome.snapshot.status === "drift" ? 3 : outcome.snapshot.status === "error" ? outcome.snapshot.exitCode || 1 : 0,
+              );
+            }
+
+            const result = await deps.drift.checkAll({
+              respectInterval: false,
+              notify: false,
+              signal: ctx.signal,
+            });
+            const hasDrift = result.checked.some((s) => s.status === "drift");
+            const hasError =
+              result.failed.length > 0 || result.checked.some((s) => s.status === "error");
+            const exitCode = hasError ? 4 : hasDrift ? 3 : 0;
+            const lines = [
+              `Checked ${result.checked.length} library(ies)` +
+                (result.failed.length > 0 ? `, ${result.failed.length} failed` : "") +
+                (result.skipped.length > 0 ? ` (skipped without sourcesPath: ${result.skipped.join(", ")})` : "") +
+                ":",
+              ...result.checked.map(formatSnapshotLine),
+              ...result.failed.map((f) => `  ! ${f.libraryId}: ${f.error}`),
+            ];
+            return reply(input.options.json, result, lines.join("\n"), exitCode);
+          }
+
+          const snapshots = libId
+            ? (() => {
+                const snap = deps.drift.getSnapshot(libId);
+                return snap ? [snap] : [];
+              })()
+            : deps.drift.listSnapshots();
+
+          const payload = {
+            schedule: {
+              enabled: settings.driftCheckEnabled,
+              intervalHours: settings.driftCheckIntervalHours,
+              notify: settings.driftCheckNotify,
+              timeoutMs: settings.driftCheckTimeoutMs,
+            },
+            snapshots,
+          };
+
+          const lines = [
+            `Drift monitor: ${
+              settings.driftCheckEnabled
+                ? `enabled (every ${settings.driftCheckIntervalHours}h, notify=${settings.driftCheckNotify ? "on" : "off"})`
+                : "disabled (manual checks only)"
+            }`,
+            ...(snapshots.length === 0
+              ? ["No drift snapshots recorded yet. Run `bb skill-crib drift --check`."]
+              : snapshots.map(formatSnapshotLine)),
+          ];
+          return reply(input.options.json, payload, lines.join("\n"));
         },
       }),
 

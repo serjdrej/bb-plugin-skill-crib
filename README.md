@@ -1,6 +1,6 @@
 # bb-plugin-skill-crib
 
-Native BB plugin (`@get-bb/plugin-sdk`) integrating [skill-crib](https://github.com/serjdrej/skill-crib) (`>=0.2.1,<0.3`) into BB projects, threads, composer mentions, and UI.
+Native BB plugin (`@get-bb/plugin-sdk`) integrating [skill-crib](https://github.com/serjdrej/skill-crib) (`>=0.2.2,<0.3`) into BB projects, threads, composer mentions, scheduled drift monitoring, and UI.
 
 ## Features
 
@@ -12,23 +12,32 @@ Native BB plugin (`@get-bb/plugin-sdk`) integrating [skill-crib](https://github.
 - **Cross-machine safety:** `server.ts` runs on the BB server host next to the libraries so remote hosts work seamlessly; `--expose-skill-root` is gated fail-closed on `threadHostId === libraryHostId`.
 - **Declarative CLI (`bb skill-crib`):** manage libraries, bindings, resolved profiles, worker status/restart, and delegate `index`, `doctor`, and `check` directly to `skill-crib`.
 
-### Composer Mentions & UI Surfaces (Phase 2)
-- **`@skill` mention provider (`bb.ui.registerMentionProvider`):** searches bound libraries (or all registered libraries when unbound, suppressed when a thread is explicitly disabled), supports `<library>:` prefix filtering, remembers recent skills per target for empty `@` queries (invalidated on config mutations), and resolves `read_skill(mode="auto")` with a 24 KiB UTF-8 safety cap and `exposeSkillRoot: false`.
-- **Skill Crib sidebar page (`navPanel`):** four sub-tabs (`Libraries`, `Bindings`, `Explorer`, `Workers`) powered by live tag-invalidated RPC (`experimental_useRpcQuery` / `experimental_useRpcMutation`).
+### Composer Mentions, Catalog & UI Surfaces (Phase 2 / 2.1)
+- **`@skill` mention provider (`bb.ui.registerMentionProvider`):** searches bound libraries (or all registered libraries when unbound, suppressed when disabled), supports `<library>:` prefix filtering, populates empty `@` and `@<lib>:` queries from recent LRU + cached read-only `skill-crib list --json`, and resolves `read_skill(mode="auto")` with a 24 KiB UTF-8 safety cap and `exposeSkillRoot: false`.
+- **Skill Crib sidebar page (`navPanel`):** four sub-tabs (`Libraries`, `Bindings`, `Explorer`, `Workers`) powered by live tag-invalidated RPC, with immediate catalog browsing + clickable `scope_prefixes` chips, smart Global doctor + prune (filtering false global `index-stale` notices for profiled libraries verified healthy), and per-library drift details.
 - **Thread Info section (`experimental_threadInfoSection`):** compact summary of active libraries, scopes, and `expose_skill_root` gating in the thread's Info tab (hidden on unbound threads).
-- **Thread Skills side-panel tab (`experimental_tab`) + command (`open-thread-skills`):** pause-aware (`experimental_useTabVisible`) thread-scoped search, outline/full/resource preview, thread override/disable controls, and one-click **Insert `@skill`** into the composer draft.
+- **Thread Skills side-panel tab (`experimental_tab`) + command (`open-thread-skills`):** pause-aware (`experimental_useTabVisible`) thread-scoped catalog browsing and search, outline/full/resource preview, thread override/disable controls, and one-click **Insert `@skill`** into the composer draft.
+
+### Scheduled Drift Monitoring (Phase 3)
+- **Durable cron sweep (`bb.background.schedule`):** opt-in (`driftCheckEnabled: false` by default) hourly non-overlapping sweep that checks each library with `sourcesPath` via `skill-crib check --json` once its `driftCheckIntervalHours` window elapses, persisting `DriftSnapshot` records in plugin KV.
+- **Deduplicated push alerts:** sends a BB push notification via `push-notifications` RPC only when a new drift revision fingerprint appears (gracefully skipped if `push-notifications` is unavailable).
+- **CLI & UI visibility:** inspect or trigger checks anytime with `bb skill-crib drift [--check [<library>]]` or the `Check all` / per-library drift badges in `Libraries`.
 
 ## Settings
 
 Editable via BB Settings or `bb plugin config skill-crib set <key> <value>`:
 
 - `command` (default `"uvx"`): runner binary (`uvx` or path to a `skill-crib` executable).
-- `packageSpec` (default `"skill-crib>=0.2.1,<0.3"`): package/wheel spec passed to `uvx --from=<spec> skill-crib` when `command` is `uvx`.
+- `packageSpec` (default `"skill-crib>=0.2.2,<0.3"`): package/wheel spec passed to `uvx --from=<spec> skill-crib` when `command` is `uvx`.
 - `requestTimeoutMs` (default `15000`): per JSON-RPC request timeout in ms.
 - `startupTimeoutMs` (default `25000`): cold worker spawn + `initialize` handshake timeout in ms.
 - `workerIdleTtlMs` (default `600000`): idle eviction TTL in ms (`0` disables TTL eviction).
 - `maxWorkers` (default `8`): maximum concurrent pooled `skill-crib serve` processes.
 - `stateHome` (default `""`): optional absolute `SKILL_CRIB_HOME` override passed to child processes.
+- `driftCheckEnabled` (default `false`): enable periodic `skill-crib check --json` runs for libraries with `sourcesPath`.
+- `driftCheckIntervalHours` (default `24`): minimum hours between automatic drift checks per library (`1..168`).
+- `driftCheckNotify` (default `true`): send a BB push notification when a scheduled run detects new drift.
+- `driftCheckTimeoutMs` (default `180000`): per-library timeout in ms for `skill-crib check`.
 
 ## CLI Quick Reference
 
@@ -52,8 +61,9 @@ bb skill-crib resolve --project proj_123
 
 # Maintain indexes and inspect health via skill-crib
 bb skill-crib index my-lib
-bb skill-crib doctor my-lib
-bb skill-crib check my-lib --sources /path/to/sources.json
+bb skill-crib doctor [my-lib] [--prune]
+bb skill-crib check my-lib [--sources /path/to/sources.json]
+bb skill-crib drift [--check [my-lib]]
 bb skill-crib status --ping
 bb skill-crib restart
 ```

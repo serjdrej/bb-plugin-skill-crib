@@ -1,5 +1,13 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { isValidAbsolutePath, suggestLibrarySlug, type PluginRuntimeSettings } from "./schema.js";
@@ -172,13 +180,26 @@ function suggestIdFromPath(libraryPath: string, registryKey: string): string {
 export function discoverRegisteredLibraries(settings: PluginRuntimeSettings): DiscoveryResult {
   const stateRoot = resolveSkillCribStateRoot(settings);
   const configPath = join(stateRoot, "config.json");
-  if (!existsSync(configPath)) {
-    return { stateRoot, configPath, exists: false, libraries: [] };
-  }
 
   let parsed: unknown;
+  let fd: number | null = null;
   try {
-    const st = statSync(configPath);
+    const preStat = lstatSync(configPath);
+    if (preStat.isSymbolicLink()) {
+      return {
+        stateRoot,
+        configPath,
+        exists: true,
+        libraries: [],
+        error: "config.json must not be a symbolic link",
+      };
+    }
+    const openFlags =
+      fsConstants.O_RDONLY |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(configPath, openFlags);
+    const st = fstatSync(fd);
     if (!st.isFile()) {
       return {
         stateRoot,
@@ -197,9 +218,22 @@ export function discoverRegisteredLibraries(settings: PluginRuntimeSettings): Di
         error: `config.json exceeds maximum size of ${MAX_CONFIG_JSON_BYTES} bytes`,
       };
     }
-    const raw = readFileSync(configPath, "utf8");
+    const raw = readFileSync(fd, "utf8");
     parsed = JSON.parse(raw);
   } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") {
+      return { stateRoot, configPath, exists: false, libraries: [] };
+    }
+    if (code === "ELOOP" || code === "EMLINK") {
+      return {
+        stateRoot,
+        configPath,
+        exists: true,
+        libraries: [],
+        error: "config.json must not be a symbolic link",
+      };
+    }
     return {
       stateRoot,
       configPath,
@@ -207,6 +241,14 @@ export function discoverRegisteredLibraries(settings: PluginRuntimeSettings): Di
       libraries: [],
       error: error instanceof Error ? error.message : String(error),
     };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
   }
 
   const rawLibraries =

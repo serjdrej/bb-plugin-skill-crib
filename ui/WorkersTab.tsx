@@ -33,6 +33,10 @@ export function WorkersTab({
     workerIdleTtlMs: number;
     maxWorkers: number;
     stateHome: string;
+    driftCheckEnabled: boolean;
+    driftCheckIntervalHours: number;
+    driftCheckNotify: boolean;
+    driftCheckTimeoutMs: number;
   };
   onRefresh: () => void;
   isFetching: boolean;
@@ -133,6 +137,12 @@ export function WorkersTab({
           <span className="sc-kv-label">Timeouts</span>
           <span>
             call {settings.requestTimeoutMs} ms · startup {settings.startupTimeoutMs} ms
+          </span>
+          <span className="sc-kv-label">Drift monitor</span>
+          <span>
+            {settings.driftCheckEnabled
+              ? `enabled · every ${settings.driftCheckIntervalHours}h · push ${settings.driftCheckNotify ? "on" : "off"} · timeout ${Math.round(settings.driftCheckTimeoutMs / 1000)}s`
+              : `disabled (manual checks only · timeout ${Math.round(settings.driftCheckTimeoutMs / 1000)}s)`}
           </span>
           {settings.stateHome ? (
             <>

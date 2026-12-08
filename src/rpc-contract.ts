@@ -3,6 +3,7 @@ import { z } from "zod";
 
 export const RPC_TAG_STATE = "skill-crib:state";
 export const RPC_TAG_WORKERS = "skill-crib:workers";
+export const RPC_TAG_DRIFT = "skill-crib:drift";
 
 export const fieldOverrideModeSchema = z.enum(["inherit", "override", "clear"]);
 export type FieldOverrideMode = z.infer<typeof fieldOverrideModeSchema>;
@@ -116,6 +117,72 @@ export const skillResourceEntryDtoSchema = z.object({
 });
 export type SkillResourceEntryDto = z.infer<typeof skillResourceEntryDtoSchema>;
 
+export const driftSourceStatusSchema = z.enum([
+  "up-to-date",
+  "drift",
+  "not-imported",
+  "refused-policy",
+  "remote-error",
+  "local-state-error",
+]);
+export type DriftSourceStatusDto = z.infer<typeof driftSourceStatusSchema>;
+
+export const driftSourceDtoSchema = z.object({
+  id: z.string(),
+  status: driftSourceStatusSchema,
+  exitCode: z.number().int(),
+  detail: z.string().nullable(),
+  lockedRevision: z.string().nullable(),
+  remoteRevision: z.string().nullable(),
+});
+export type DriftSourceDto = z.infer<typeof driftSourceDtoSchema>;
+
+export const driftSnapshotDtoSchema = z.object({
+  libraryId: z.string(),
+  checkedAt: z.number(),
+  durationMs: z.number().int(),
+  exitCode: z.number().int(),
+  status: z.enum(["up-to-date", "drift", "error"]),
+  sources: z.array(driftSourceDtoSchema),
+  errors: z.array(z.string()),
+  parseError: z.string().nullable(),
+  timedOut: z.boolean(),
+  notifiedFingerprint: z.string().nullable(),
+});
+export type DriftSnapshotDto = z.infer<typeof driftSnapshotDtoSchema>;
+
+export const libraryDoctorDtoSchema = z.object({
+  libraryId: z.string(),
+  exitCode: z.number().int(),
+  status: z.string(),
+  healthy: z.boolean(),
+  findings: z.array(z.string()),
+  inputErrors: z.array(z.string()),
+  parseError: z.string().nullable(),
+  unsupportedVersion: z.boolean(),
+  stdout: z.string(),
+  stderr: z.string(),
+  timedOut: z.boolean(),
+});
+export type LibraryDoctorDto = z.infer<typeof libraryDoctorDtoSchema>;
+
+export const smartDoctorDtoSchema = z.object({
+  scope: z.string(),
+  pruned: z.boolean(),
+  healthy: z.boolean(),
+  exitCode: z.number().int(),
+  stateRootFindings: z.array(z.string()),
+  stateRootInputErrors: z.array(z.string()),
+  suppressedFalseStaleCount: z.number().int(),
+  libraries: z.array(libraryDoctorDtoSchema),
+  parseError: z.string().nullable(),
+  unsupportedVersion: z.boolean(),
+  rawStdout: z.string(),
+  rawStderr: z.string(),
+  timedOut: z.boolean(),
+});
+export type SmartDoctorDto = z.infer<typeof smartDoctorDtoSchema>;
+
 export const skillCribRpc = defineRpcContract({
   overview: {
     experimental_description: "Read registered libraries, bindings, runtime settings, and pooled workers.",
@@ -131,6 +198,10 @@ export const skillCribRpc = defineRpcContract({
         workerIdleTtlMs: z.number().int(),
         maxWorkers: z.number().int(),
         stateHome: z.string(),
+        driftCheckEnabled: z.boolean(),
+        driftCheckIntervalHours: z.number().int(),
+        driftCheckNotify: z.boolean(),
+        driftCheckTimeoutMs: z.number().int(),
       }),
       libraries: z.array(libraryDtoSchema),
       projectBindings: z.array(
@@ -146,8 +217,9 @@ export const skillCribRpc = defineRpcContract({
         }),
       ),
       workers: z.array(workerStatsDtoSchema),
+      driftSnapshots: z.array(driftSnapshotDtoSchema),
     }),
-    tags: () => [RPC_TAG_STATE, RPC_TAG_WORKERS],
+    tags: () => [RPC_TAG_STATE, RPC_TAG_WORKERS, RPC_TAG_DRIFT],
   },
 
   default_access_set: {
@@ -286,6 +358,26 @@ export const skillCribRpc = defineRpcContract({
     tags: () => [RPC_TAG_STATE],
   },
 
+  skills_catalog: {
+    experimental_description: "List available skills and scope prefixes via read-only `skill-crib list --json` (cached).",
+    input: z.object({
+      libraryId: z.string().min(1),
+      scopes: z.array(z.string()).nullable().optional(),
+      threadId: z.string().nullable().optional(),
+      projectId: z.string().nullable().optional(),
+      forceRefresh: z.boolean().optional(),
+    }),
+    output: z.object({
+      libraryId: z.string(),
+      skills: z.array(skillSearchHitDtoSchema),
+      unavailableSkillIds: z.array(z.string()),
+      scopePrefixes: z.array(z.string()),
+      fetchedAt: z.number(),
+      degradedReason: z.string().nullable(),
+      unsupportedVersion: z.boolean(),
+    }),
+  },
+
   skills_search: {
     experimental_description: "Search skills in a registered library via the pooled skill-crib worker.",
     input: z.object({
@@ -364,13 +456,41 @@ export const skillCribRpc = defineRpcContract({
     output: oneShotDtoSchema,
   },
 
+  ops_doctor_smart: {
+    experimental_description: "Run structured `skill-crib doctor --json` with smart per-library aggregation and false-stale filtering.",
+    input: z.object({
+      libraryId: z.string().min(1).nullable().optional(),
+      prune: z.boolean().optional(),
+    }),
+    output: smartDoctorDtoSchema,
+  },
+
   ops_check: {
-    experimental_description: "Run one-shot `skill-crib check` against sources.json (capped at 60s).",
+    experimental_description: "Run one-shot `skill-crib check --json` against sources.json and update drift snapshot.",
     input: z.object({
       libraryId: z.string().min(1),
       sourcesPath: z.string().min(1).nullable().optional(),
     }),
-    output: oneShotDtoSchema,
+    output: oneShotDtoSchema.extend({
+      snapshot: driftSnapshotDtoSchema.nullable(),
+    }),
+  },
+
+  drift_check_now: {
+    experimental_description: "Run immediate `skill-crib check --json` for one library or all libraries with sourcesPath.",
+    input: z.object({
+      libraryId: z.string().min(1).nullable().optional(),
+    }),
+    output: z.object({
+      checked: z.array(driftSnapshotDtoSchema),
+      skipped: z.array(z.string()),
+      failed: z.array(
+        z.object({
+          libraryId: z.string(),
+          error: z.string(),
+        }),
+      ),
+    }),
   },
 
   workers_ping: {

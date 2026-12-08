@@ -4,6 +4,9 @@ import {
   type ExperimentalPluginRpcHandlersWithContext,
 } from "@get-bb/plugin-sdk";
 import { ZodError } from "zod";
+import type { SkillCatalogCache } from "./catalog-cache.js";
+import type { DriftMonitor } from "./drift.js";
+import { runSmartDoctor } from "./health.js";
 import { buildDynamicInstructions } from "./instructions.js";
 import {
   resolveMentionTarget,
@@ -73,6 +76,8 @@ export interface StateMutationEvent {
 export interface RpcDependencies {
   store: ConfigStore;
   pool: WorkerPool;
+  catalog: SkillCatalogCache;
+  drift: DriftMonitor;
   mentions: SkillMentionController;
   getSettings: () => PluginRuntimeSettings;
   getPrimaryHostId: () => Promise<string | null>;
@@ -321,11 +326,16 @@ export function createSkillCribRpcHandlers(
           workerIdleTtlMs: settings.workerIdleTtlMs,
           maxWorkers: settings.maxWorkers,
           stateHome: settings.stateHome,
+          driftCheckEnabled: settings.driftCheckEnabled,
+          driftCheckIntervalHours: settings.driftCheckIntervalHours,
+          driftCheckNotify: settings.driftCheckNotify,
+          driftCheckTimeoutMs: settings.driftCheckTimeoutMs,
         },
         libraries,
         projectBindings,
         threadBindings,
         workers,
+        driftSnapshots: deps.drift.listSnapshots(),
       };
     },
 
@@ -514,6 +524,12 @@ export function createSkillCribRpcHandlers(
 
       const { previous, library } = await deps.store.upsertLibrary(record);
       const invalidatedWorkers = previous ? await deps.pool.invalidateLibrary(library.id) : 0;
+      if (
+        previous?.sourcesPath &&
+        (previous.sourcesPath !== library.sourcesPath || previous.path !== library.path)
+      ) {
+        await deps.drift.removeLibrarySnapshot(library.id);
+      }
 
       deps.onMutate({
         tags: invalidatedWorkers > 0 ? [RPC_TAG_STATE, RPC_TAG_WORKERS] : [RPC_TAG_STATE],
@@ -550,6 +566,7 @@ export function createSkillCribRpcHandlers(
       }
 
       const closedWorkers = await deps.pool.invalidateLibrary(input.id);
+      await deps.drift.removeLibrarySnapshot(input.id);
       deps.onMutate({
         tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
         libraryId: input.id,
@@ -775,6 +792,34 @@ export function createSkillCribRpcHandlers(
       };
     },
 
+    async skills_catalog(input, ctx) {
+      const profile = await resolveExplorerProfile({
+        libraryId: input.libraryId,
+        scopes: input.scopes,
+        threadId: input.threadId,
+        projectId: input.projectId,
+        signal: ctx.experimental_signal,
+      });
+
+      const snapshot = await deps.catalog.getCatalog({
+        libraryId: profile.libraryId,
+        libraryPath: profile.libraryPath,
+        scopes: profile.scopes,
+        signal: ctx.experimental_signal,
+        forceRefresh: Boolean(input.forceRefresh),
+      });
+
+      return {
+        libraryId: snapshot.libraryId,
+        skills: snapshot.skills,
+        unavailableSkillIds: snapshot.unavailableSkillIds,
+        scopePrefixes: snapshot.scopePrefixes,
+        fetchedAt: snapshot.fetchedAt,
+        degradedReason: snapshot.degradedReason,
+        unsupportedVersion: snapshot.unsupportedVersion,
+      };
+    },
+
     async skills_search(input, ctx) {
       const profile = await resolveExplorerProfile({
         libraryId: input.libraryId,
@@ -991,6 +1036,35 @@ export function createSkillCribRpcHandlers(
       return toOneShotDto("doctor", res);
     },
 
+    async ops_doctor_smart(input, ctx) {
+      if (input.libraryId && !deps.store.getLibrary(input.libraryId)) {
+        throw new experimental_PluginRpcRefusal({
+          code: "not_found",
+          message: `Unknown library "${input.libraryId}".`,
+        });
+      }
+      try {
+        return await runSmartDoctor(
+          {
+            store: deps.store,
+            getSettings: deps.getSettings,
+            runCommand: execCommand,
+          },
+          {
+            libraryId: input.libraryId ?? null,
+            prune: Boolean(input.prune),
+            signal: ctx.experimental_signal,
+            timeoutMs: RPC_ONE_SHOT_TIMEOUT_MS,
+          },
+        );
+      } catch (error) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: `Failed to execute skill-crib doctor: ${stripAbsolutePaths(error instanceof Error ? error.message : String(error))}`,
+        });
+      }
+    },
+
     async ops_check(input, ctx) {
       const lib = deps.store.getLibrary(input.libraryId);
       if (!lib) {
@@ -1000,36 +1074,80 @@ export function createSkillCribRpcHandlers(
         });
       }
 
-      let sources: string | null = lib.sourcesPath ?? null;
+      let sourcesOverride: string | null = null;
       if (input.sourcesPath) {
         try {
-          sources = absolutePathSchema.parse(input.sourcesPath.trim());
+          sourcesOverride = absolutePathSchema.parse(input.sourcesPath.trim());
         } catch (error) {
           throwInvalidRefusal(error);
         }
       }
-      if (!sources) {
+      if (!sourcesOverride && !lib.sourcesPath) {
         throw new experimental_PluginRpcRefusal({
           code: "invalid",
           message: `No sources.json configured for library "${lib.id}". Set sourcesPath on the library first.`,
         });
       }
 
-      const args = ["check", `--library=${lib.path}`, `--sources=${sources}`];
-      const invocation = buildSkillCribInvocation(deps.getSettings(), args);
-      let res: OneShotResult;
+      const rpcTimeoutMs = Math.min(deps.getSettings().driftCheckTimeoutMs, 120_000);
       try {
-        res = await execCommand(invocation, {
+        const outcome = await deps.drift.checkLibrary(lib.id, {
+          sourcesPathOverride: sourcesOverride,
+          notify: false,
           signal: ctx.experimental_signal,
-          timeoutMs: RPC_ONE_SHOT_TIMEOUT_MS,
+          timeoutMs: rpcTimeoutMs,
         });
+        return {
+          ...toOneShotDto("check", outcome.raw),
+          snapshot: outcome.snapshot,
+        };
       } catch (error) {
         throw new experimental_PluginRpcRefusal({
           code: "invalid",
           message: `Failed to execute skill-crib check: ${stripAbsolutePaths(error instanceof Error ? error.message : String(error))}`,
         });
       }
-      return toOneShotDto("check", res);
+    },
+
+    async drift_check_now(input, ctx) {
+      const libId = input.libraryId ?? null;
+      const rpcTimeoutMs = Math.min(deps.getSettings().driftCheckTimeoutMs, 120_000);
+
+      if (libId) {
+        const lib = deps.store.getLibrary(libId);
+        if (!lib) {
+          throw new experimental_PluginRpcRefusal({
+            code: "not_found",
+            message: `Unknown library "${libId}".`,
+          });
+        }
+        if (!lib.sourcesPath) {
+          throw new experimental_PluginRpcRefusal({
+            code: "invalid",
+            message: `No sources.json configured for library "${lib.id}".`,
+          });
+        }
+        try {
+          const outcome = await deps.drift.checkLibrary(lib.id, {
+            notify: false,
+            signal: ctx.experimental_signal,
+            timeoutMs: rpcTimeoutMs,
+          });
+          return { checked: [outcome.snapshot], skipped: [], failed: [] };
+        } catch (error) {
+          throw new experimental_PluginRpcRefusal({
+            code: "invalid",
+            message: `Failed to check drift for "${lib.id}": ${stripAbsolutePaths(error instanceof Error ? error.message : String(error))}`,
+          });
+        }
+      }
+
+      return deps.drift.checkAll({
+        respectInterval: false,
+        notify: false,
+        signal: ctx.experimental_signal,
+        timeoutMs: rpcTimeoutMs,
+      });
     },
 
     async workers_ping(_input, ctx) {

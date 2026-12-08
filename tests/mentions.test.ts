@@ -14,7 +14,7 @@ import {
   truncateUtf8,
 } from "../src/mentions.js";
 import type { InvocationBuilder } from "../src/pool.js";
-import { buildServeArgs } from "../src/runner.js";
+import { buildServeArgs, type OneShotResult } from "../src/runner.js";
 import { extractSkillTitle } from "../src/tool-payload.js";
 
 const FAKE_SCRIPT = resolve(import.meta.dirname, "fixtures", "fake-skill-crib.mjs");
@@ -28,9 +28,19 @@ const fakeInvocationBuilder: InvocationBuilder = (profile) => ({
 function createHarness(options?: {
   threadProjectById?: Record<string, string>;
   failingThreadIds?: readonly string[];
+  runCommand?: (inv: { command: string; args: string[] }) => Promise<OneShotResult>;
 }) {
   const threadProjectById = options?.threadProjectById ?? {};
   const failing = new Set(options?.failingThreadIds ?? []);
+  const defaultRunCommand = async (): Promise<OneShotResult> => ({
+    exitCode: 5,
+    status: "local_state_error",
+    stdout: "",
+    stderr: "simulated unavailable catalog for LRU-only test\n",
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    timedOut: false,
+  });
   const { bb, harness } = createFakePluginHost({
     pluginId: "skill-crib",
     agentSkillIds: ["skill-crib"],
@@ -61,6 +71,9 @@ function createHarness(options?: {
 
   const plugin = createSkillCribPlugin({
     buildInvocation: fakeInvocationBuilder,
+    runCommand: options?.runCommand
+      ? async (inv) => options.runCommand!(inv)
+      : defaultRunCommand,
   });
 
   return { bb, harness, plugin };

@@ -11,7 +11,7 @@ export const SKILL_CRIB_TOOL_NAMES = [
 
 export type SkillCribToolName = (typeof SKILL_CRIB_TOOL_NAMES)[number];
 
-const FORBIDDEN_UNICODE_RE = /[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}]/u;
+const FORBIDDEN_UNICODE_RE = /[\p{C}\p{Zl}\p{Zp}]/u;
 const SKILL_ID_PATTERN =
   // eslint-disable-next-line no-control-regex
   /^(?!\/)(?![A-Za-z]:)(?!.*\\)(?!.*(?:^|\/)\.\.(?:\/|$))[^\x00-\x1F\x7F]+$/;
@@ -314,16 +314,24 @@ export interface PluginRuntimeSettings {
   workerIdleTtlMs: number;
   maxWorkers: number;
   stateHome: string;
+  driftCheckEnabled: boolean;
+  driftCheckIntervalHours: number;
+  driftCheckNotify: boolean;
+  driftCheckTimeoutMs: number;
 }
 
 export const DEFAULT_RUNTIME_SETTINGS: PluginRuntimeSettings = {
   command: "uvx",
-  packageSpec: "skill-crib>=0.2.1,<0.3",
+  packageSpec: "skill-crib>=0.2.2,<0.3",
   requestTimeoutMs: 15_000,
   startupTimeoutMs: 25_000,
   workerIdleTtlMs: 600_000,
   maxWorkers: 8,
   stateHome: "",
+  driftCheckEnabled: false,
+  driftCheckIntervalHours: 24,
+  driftCheckNotify: true,
+  driftCheckTimeoutMs: 180_000,
 };
 
 // ---------------------------------------------------------------------------

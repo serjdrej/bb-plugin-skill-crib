@@ -105,6 +105,10 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
   const [hits, setHits] = useState<SkillSearchHitDto[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
 
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogSkills, setCatalogSkills] = useState<SkillSearchHitDto[]>([]);
+  const [catalogDegradedReason, setCatalogDegradedReason] = useState<string | null>(null);
+
   const [loadingSkill, setLoadingSkill] = useState(false);
   const [loadedSkill, setLoadedSkill] = useState<LoadedSkill | null>(null);
   const [loadingResource, setLoadingResource] = useState(false);
@@ -117,6 +121,7 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
   const [overrideLibraryId, setOverrideLibraryId] = useState("");
   const [overrideScopesText, setOverrideScopesText] = useState("");
 
+  const catalogSeq = useRef(0);
   const searchSeq = useRef(0);
   const readSeq = useRef(0);
   const resourceSeq = useRef(0);
@@ -125,10 +130,13 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
   const activeScopesKey = (activeLibrarySummary?.scopes ?? []).join("\0");
 
   useEffect(() => {
+    catalogSeq.current += 1;
     searchSeq.current += 1;
     readSeq.current += 1;
     resourceSeq.current += 1;
     setHits([]);
+    setCatalogSkills([]);
+    setCatalogDegradedReason(null);
     setSearchError(null);
     setHasSearched(false);
     setLoadedSkill(null);
@@ -161,6 +169,8 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
     if (!selectedLibraryId || resolved?.disabled) return;
     const trimmed = searchText.trim();
     if (!trimmed) {
+      searchSeq.current += 1;
+      setSearching(false);
       setHits([]);
       setSearchError(null);
       setHasSearched(false);
@@ -193,8 +203,46 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
 
   useEffect(() => {
     if (!isVisible || !selectedLibraryId || resolved?.disabled) return;
+    const seq = ++catalogSeq.current;
+    setCatalogLoading(true);
+    setCatalogSkills([]);
+    setCatalogDegradedReason(null);
+    void rpc
+      .call("skills_catalog", {
+        libraryId: selectedLibraryId,
+        threadId,
+        projectId,
+      })
+      .then((res) => {
+        if (seq !== catalogSeq.current) return;
+        setCatalogSkills(res.skills);
+        setCatalogDegradedReason(res.degradedReason);
+      })
+      .catch((error) => {
+        if (seq !== catalogSeq.current) return;
+        setCatalogSkills([]);
+        setCatalogDegradedReason(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (seq === catalogSeq.current) setCatalogLoading(false);
+      });
+  }, [
+    rpc,
+    isVisible,
+    selectedLibraryId,
+    activeScopesKey,
+    resolved?.disabled,
+    resolved?.source,
+    threadId,
+    projectId,
+  ]);
+
+  useEffect(() => {
+    if (!isVisible || !selectedLibraryId || resolved?.disabled) return;
     const trimmed = query.trim();
     if (!trimmed) {
+      searchSeq.current += 1;
+      setSearching(false);
       setHits([]);
       setSearchError(null);
       setHasSearched(false);
@@ -487,8 +535,15 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
                 value={selectedLibraryId}
                 onValueChange={(next) => {
                   setSelectedLibraryId(next);
+                  setCatalogSkills([]);
+                  setCatalogDegradedReason(null);
+                  setHits([]);
+                  setSearchError(null);
+                  setHasSearched(false);
+                  setSearching(false);
                   setLoadedSkill(null);
                   setLoadedResource(null);
+                  searchSeq.current += 1;
                   readSeq.current += 1;
                   resourceSeq.current += 1;
                 }}
@@ -559,10 +614,70 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
             {searchError ? <div className="sc-alert">{searchError}</div> : null}
 
             {!hasSearched ? (
-              <div className="sc-subtle">
-                Search skills above or type <code className="sc-mono">@</code> in the composer to
-                insert a skill directly into your next message.
-              </div>
+              catalogLoading && catalogSkills.length === 0 ? (
+                <div className="sc-subtle">Loading library catalog…</div>
+              ) : catalogSkills.length === 0 ? (
+                <div className="sc-subtle">
+                  {catalogDegradedReason
+                    ? `Catalog unavailable (${catalogDegradedReason}). Search above or type @ in the composer.`
+                    : "Search skills above or type @ in the composer to insert a skill directly into your next message."}
+                </div>
+              ) : (
+                <div className="sc-stack" style={{ gap: 4 }}>
+                  <div className="sc-row" style={{ justifyContent: "space-between" }}>
+                    <span className="sc-xs">Available in {selectedLibraryId}</span>
+                    <Badge>{catalogSkills.length}</Badge>
+                  </div>
+                  {catalogSkills.map((hit) => (
+                    <div
+                      key={hit.id}
+                      className={
+                        loadedSkill?.id === hit.id && loadedSkill.libraryId === selectedLibraryId
+                          ? "sc-hit sc-hit-active"
+                          : "sc-hit"
+                      }
+                      style={{ gap: 5 }}
+                    >
+                      <div
+                        className="sc-row"
+                        style={{ justifyContent: "space-between", alignItems: "flex-start" }}
+                      >
+                        <button
+                          type="button"
+                          className="sc-btn-ghost"
+                          style={{
+                            padding: 0,
+                            border: 0,
+                            background: "transparent",
+                            textAlign: "start",
+                            flex: 1,
+                            minWidth: 0,
+                          }}
+                          onClick={() => void openSkill(hit.id, hit.name, "auto", null)}
+                        >
+                          <div className="sc-hit-name">{hit.name}</div>
+                          <div className="sc-mono sc-xs">
+                            {hit.id} · {formatBytes(hit.skillBytes)}
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="sc-btn sc-btn-sm"
+                          title={`Insert @${hit.name} into composer`}
+                          onClick={() =>
+                            insertMentionIntoComposer(selectedLibraryId, hit.id, hit.name)
+                          }
+                        >
+                          <HostIcon name="Plus" className="w-3 h-3" />
+                          Insert @skill
+                        </button>
+                      </div>
+                      {hit.description ? <div className="sc-hit-desc">{hit.description}</div> : null}
+                    </div>
+                  ))}
+                </div>
+              )
             ) : hits.length === 0 ? (
               <div className="sc-subtle">No matching skills for &ldquo;{query.trim()}&rdquo;.</div>
             ) : (

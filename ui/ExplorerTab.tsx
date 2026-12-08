@@ -62,6 +62,12 @@ export function ExplorerTab({
   const [unavailableSkillIds, setUnavailableSkillIds] = useState<string[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
 
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogSkills, setCatalogSkills] = useState<SkillSearchHitDto[]>([]);
+  const [catalogUnavailableIds, setCatalogUnavailableIds] = useState<string[]>([]);
+  const [catalogScopePrefixes, setCatalogScopePrefixes] = useState<string[]>([]);
+  const [catalogDegradedReason, setCatalogDegradedReason] = useState<string | null>(null);
+
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [readMode, setReadMode] = useState<ReadMode>("auto");
   const [activeSection, setActiveSection] = useState<string | null>(null);
@@ -71,6 +77,8 @@ export function ExplorerTab({
   const [loadingResource, setLoadingResource] = useState(false);
   const [loadedResource, setLoadedResource] = useState<LoadedResource | null>(null);
 
+  const catalogSeq = useRef(0);
+  const prefixesSeq = useRef(0);
   const searchSeq = useRef(0);
   const readSeq = useRef(0);
   const resourceSeq = useRef(0);
@@ -81,9 +89,19 @@ export function ExplorerTab({
     lastAppliedInitialRef.current = initialLibraryId;
     if (initialLibraryId && libraries.some((l) => l.id === initialLibraryId)) {
       setLibraryId(initialLibraryId);
+      setScopesText("");
+      setCatalogSkills([]);
+      setCatalogUnavailableIds([]);
+      setCatalogDegradedReason(null);
+      setHits([]);
+      setUnavailableSkillIds([]);
+      setSearchError(null);
+      setHasSearched(false);
+      setSearching(false);
       setSelectedSkillId(null);
       setLoadedSkill(null);
       setLoadedResource(null);
+      searchSeq.current += 1;
       readSeq.current += 1;
       resourceSeq.current += 1;
     }
@@ -96,9 +114,19 @@ export function ExplorerTab({
     }
     if (!libraries.some((l) => l.id === libraryId)) {
       setLibraryId(libraries[0]!.id);
+      setScopesText("");
+      setCatalogSkills([]);
+      setCatalogUnavailableIds([]);
+      setCatalogDegradedReason(null);
+      setHits([]);
+      setUnavailableSkillIds([]);
+      setSearchError(null);
+      setHasSearched(false);
+      setSearching(false);
       setSelectedSkillId(null);
       setLoadedSkill(null);
       setLoadedResource(null);
+      searchSeq.current += 1;
       readSeq.current += 1;
       resourceSeq.current += 1;
     }
@@ -114,10 +142,74 @@ export function ExplorerTab({
     return parsed.length > 0 ? parsed : undefined;
   }, [scopesText]);
 
+  // Load unfiltered library scope prefixes once per library so scope filter chips stay clickable.
+  useEffect(() => {
+    if (!libraryId) {
+      setCatalogScopePrefixes([]);
+      return;
+    }
+    const seq = ++prefixesSeq.current;
+    void rpc
+      .call("skills_catalog", { libraryId, scopes: null })
+      .then((res) => {
+        if (seq !== prefixesSeq.current) return;
+        setCatalogScopePrefixes(res.scopePrefixes);
+      })
+      .catch(() => {
+        if (seq !== prefixesSeq.current) return;
+        setCatalogScopePrefixes([]);
+      });
+  }, [rpc, libraryId]);
+
+  // Load active catalog for browse-without-searching view whenever library or scope filter changes.
+  useEffect(() => {
+    if (!libraryId) {
+      setCatalogSkills([]);
+      setCatalogUnavailableIds([]);
+      setCatalogDegradedReason(null);
+      return;
+    }
+    const seq = ++catalogSeq.current;
+    setCatalogLoading(true);
+    setCatalogSkills([]);
+    setCatalogUnavailableIds([]);
+    setCatalogDegradedReason(null);
+    void rpc
+      .call("skills_catalog", {
+        libraryId,
+        ...(effectiveScopes ? { scopes: effectiveScopes } : {}),
+      })
+      .then((res) => {
+        if (seq !== catalogSeq.current) return;
+        setCatalogSkills(res.skills);
+        setCatalogUnavailableIds(res.unavailableSkillIds);
+        setCatalogDegradedReason(res.degradedReason);
+      })
+      .catch((error) => {
+        if (seq !== catalogSeq.current) return;
+        setCatalogSkills([]);
+        setCatalogUnavailableIds([]);
+        setCatalogDegradedReason(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (seq === catalogSeq.current) setCatalogLoading(false);
+      });
+  }, [rpc, libraryId, effectiveScopes]);
+
+  function toggleScopePrefix(prefix: string) {
+    const current = parseTokenList(scopesText);
+    const next = current.includes(prefix)
+      ? current.filter((item) => item !== prefix)
+      : [...current, prefix];
+    setScopesText(next.join(", "));
+  }
+
   async function runSearch(searchQuery: string) {
     if (!libraryId) return;
     const trimmed = searchQuery.trim();
     if (!trimmed) {
+      searchSeq.current += 1;
+      setSearching(false);
       setHits([]);
       setUnavailableSkillIds([]);
       setSearchError(null);
@@ -155,6 +247,8 @@ export function ExplorerTab({
     if (!libraryId) return;
     const trimmed = query.trim();
     if (!trimmed) {
+      searchSeq.current += 1;
+      setSearching(false);
       setHits([]);
       setUnavailableSkillIds([]);
       setSearchError(null);
@@ -257,9 +351,19 @@ export function ExplorerTab({
               value={libraryId}
               onValueChange={(next) => {
                 setLibraryId(next);
+                setScopesText("");
+                setCatalogSkills([]);
+                setCatalogUnavailableIds([]);
+                setCatalogDegradedReason(null);
+                setHits([]);
+                setUnavailableSkillIds([]);
+                setSearchError(null);
+                setHasSearched(false);
+                setSearching(false);
                 setSelectedSkillId(null);
                 setLoadedSkill(null);
                 setLoadedResource(null);
+                searchSeq.current += 1;
                 readSeq.current += 1;
                 resourceSeq.current += 1;
                 onSelectLibrary?.(next);
@@ -302,28 +406,83 @@ export function ExplorerTab({
             {searching ? "Searching…" : "Search"}
           </button>
         </form>
+
+        {catalogScopePrefixes.length > 0 ? (
+          <div className="sc-field">
+            <span className="sc-xs">Scope prefixes</span>
+            <div className="sc-outline-chips">
+              {catalogScopePrefixes.map((prefix) => {
+                const active = (effectiveScopes ?? []).includes(prefix);
+                return (
+                  <button
+                    key={prefix}
+                    type="button"
+                    className={active ? "sc-chip sc-chip-active" : "sc-chip"}
+                    onClick={() => toggleScopePrefix(prefix)}
+                  >
+                    <span className="sc-mono">{prefix}</span>
+                  </button>
+                );
+              })}
+              {effectiveScopes && effectiveScopes.length > 0 ? (
+                <button
+                  type="button"
+                  className="sc-chip"
+                  onClick={() => setScopesText("")}
+                >
+                  Clear filter
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
       </div>
 
       {searchError ? <div className="sc-alert">{searchError}</div> : null}
 
       <div className="sc-explorer">
-        {/* Left: search results */}
+        {/* Left: search results or v0.2.2 catalog */}
         <div className="sc-card">
           <div className="sc-row" style={{ justifyContent: "space-between" }}>
-            <span className="sc-card-title">Results</span>
+            <span className="sc-card-title">{hasSearched ? "Results" : "Catalog"}</span>
             <div className="sc-row">
-              {hasSearched ? <Badge>{hits.length}</Badge> : null}
-              {unavailableSkillIds.length > 0 ? (
-                <Badge tone="warn">{unavailableSkillIds.length} unavailable</Badge>
+              <Badge>{hasSearched ? hits.length : catalogSkills.length}</Badge>
+              {(hasSearched ? unavailableSkillIds : catalogUnavailableIds).length > 0 ? (
+                <Badge tone="warn">
+                  {(hasSearched ? unavailableSkillIds : catalogUnavailableIds).length} unavailable
+                </Badge>
               ) : null}
             </div>
           </div>
 
           {!hasSearched ? (
-            <div className="sc-subtle">
-              Type keywords above to query <code className="sc-mono">search_skills</code> in{" "}
-              <strong className="sc-mono">{libraryId}</strong>.
-            </div>
+            catalogLoading && catalogSkills.length === 0 ? (
+              <div className="sc-subtle">Loading catalog…</div>
+            ) : catalogSkills.length === 0 ? (
+              <div className="sc-subtle">
+                {catalogDegradedReason
+                  ? `Catalog unavailable (${catalogDegradedReason}). Type keywords above to search.`
+                  : "No skills matched the current scope filter."}
+              </div>
+            ) : (
+              <div className="sc-hit-list">
+                {catalogSkills.map((hit) => (
+                  <button
+                    key={hit.id}
+                    type="button"
+                    className={selectedSkillId === hit.id ? "sc-hit sc-hit-active" : "sc-hit"}
+                    onClick={() => void loadSkill(hit.id, "auto", null)}
+                  >
+                    <div className="sc-row" style={{ justifyContent: "space-between", width: "100%" }}>
+                      <span className="sc-hit-name">{hit.name}</span>
+                      <span className="sc-xs">{formatBytes(hit.skillBytes)}</span>
+                    </div>
+                    <span className="sc-mono sc-xs">{hit.id}</span>
+                    {hit.description ? <span className="sc-hit-desc">{hit.description}</span> : null}
+                  </button>
+                ))}
+              </div>
+            )
           ) : hits.length === 0 ? (
             <div className="sc-subtle">
               No matching skills. Try terms the skill itself would use in its name or description.

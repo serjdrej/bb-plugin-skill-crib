@@ -2,11 +2,14 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { experimental_trackChildProcesses } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, experimental_trackChildProcesses } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it } from "vitest";
+import { runSmartDoctor } from "../src/health.js";
 import { WorkerPool } from "../src/pool.js";
 import { buildSkillCribInvocation, runSkillCribCommand } from "../src/runner.js";
 import { DEFAULT_RUNTIME_SETTINGS } from "../src/schema.js";
+import { ConfigStore } from "../src/store.js";
+import { parseDoctorJsonResult, parseListJsonResult } from "../src/v022.js";
 
 function hasLiveSkillCrib(): boolean {
   try {
@@ -30,7 +33,7 @@ afterEach(() => {
   }
 });
 
-describe.skipIf(!LIVE_AVAILABLE)("live integration with real skill-crib>=0.2.1,<0.3", () => {
+describe.skipIf(!LIVE_AVAILABLE)("live integration with real skill-crib>=0.2.2,<0.3", () => {
   it(
     "indexes a synthetic library, serves scoped searches, reads sections/resources, gates skill_root, and disposes cleanly",
     async () => {
@@ -73,20 +76,96 @@ describe.skipIf(!LIVE_AVAILABLE)("live integration with real skill-crib>=0.2.1,<
         stateHome,
       };
 
-      // 1) Build index via one-shot runner
+      // 1) Build index via one-shot runner (with external aliases to verify smart global doctor)
+      const aliasesPath = join(root, "aliases.json");
+      writeFileSync(
+        aliasesPath,
+        JSON.stringify({ schema_version: 1, aliases: { rest: ["api"] } }),
+        "utf8",
+      );
       const idxRes = await runSkillCribCommand(
-        buildSkillCribInvocation(settings, ["index", "--library", libDir]),
+        buildSkillCribInvocation(settings, [
+          "index",
+          "--library",
+          libDir,
+          "--aliases",
+          aliasesPath,
+        ]),
         { timeoutMs: 30_000 },
       );
       expect(idxRes.exitCode).toBe(0);
 
-      // 2) Doctor passes cleanly
+      // 2) Structured v0.2.2 `list --json` and `doctor --json` + smart global doctor
+      const listAllRes = await runSkillCribCommand(
+        buildSkillCribInvocation(settings, ["list", "--library", libDir, "--json"]),
+        { timeoutMs: 30_000 },
+      );
+      const parsedListAll = parseListJsonResult(listAllRes);
+      expect(parsedListAll.ok).toBe(true);
+      if (parsedListAll.ok) {
+        expect(parsedListAll.data.skills.map((s) => s.id)).toEqual([
+          "core/api-design",
+          "private/secret-skill",
+        ]);
+        expect(parsedListAll.data.scope_prefixes).toEqual(["core", "private"]);
+      }
+
+      const listScopedRes = await runSkillCribCommand(
+        buildSkillCribInvocation(settings, [
+          "list",
+          "--library",
+          libDir,
+          "--scope",
+          "core",
+          "--json",
+        ]),
+        { timeoutMs: 30_000 },
+      );
+      const parsedListScoped = parseListJsonResult(listScopedRes);
+      expect(parsedListScoped.ok).toBe(true);
+      if (parsedListScoped.ok) {
+        expect(parsedListScoped.data.skills.map((s) => s.id)).toEqual(["core/api-design"]);
+        expect(parsedListScoped.data.scope_prefixes).toEqual(["core"]);
+      }
+
       const docRes = await runSkillCribCommand(
-        buildSkillCribInvocation(settings, ["doctor", "--library", libDir]),
+        buildSkillCribInvocation(settings, [
+          "doctor",
+          "--library",
+          libDir,
+          "--aliases",
+          aliasesPath,
+          "--json",
+        ]),
         { timeoutMs: 30_000 },
       );
       expect(docRes.exitCode).toBe(0);
-      expect(docRes.stdout).toContain("healthy");
+      const parsedDoc = parseDoctorJsonResult(docRes);
+      expect(parsedDoc.ok).toBe(true);
+      if (parsedDoc.ok) {
+        expect(parsedDoc.data.healthy).toBe(true);
+        expect(parsedDoc.data.findings).toEqual([]);
+      }
+
+      // Smart global doctor suppresses the expected global `index-stale` caused by external aliases
+      const { bb: fakeBb } = createFakePluginHost({ pluginId: "skill-crib" });
+      const liveStore = new ConfigStore(fakeBb.storage.kv, { warn: () => {} });
+      await liveStore.hydrate();
+      await liveStore.upsertLibrary({
+        id: "fixture",
+        path: libDir,
+        defaultAliases: aliasesPath,
+      });
+      const smartReport = await runSmartDoctor({
+        store: liveStore,
+        getSettings: () => settings,
+      });
+      expect(smartReport.healthy).toBe(true);
+      expect(smartReport.exitCode).toBe(0);
+      expect(smartReport.suppressedFalseStaleCount).toBe(1);
+      expect(smartReport.stateRootFindings).toEqual([]);
+      expect(smartReport.libraries).toHaveLength(1);
+      expect(smartReport.libraries[0]!.healthy).toBe(true);
 
       // 3) Serve via WorkerPool with scope=["core"]
       const pool = new WorkerPool({
@@ -99,7 +178,7 @@ describe.skipIf(!LIVE_AVAILABLE)("live integration with real skill-crib>=0.2.1,<
           libraryId: "fixture",
           libraryPath: libDir,
           scopes: ["core"],
-          aliases: null,
+          aliases: aliasesPath,
           lexicons: [],
           exposeSkillRoot: false,
         };

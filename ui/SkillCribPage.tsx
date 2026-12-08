@@ -123,6 +123,7 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
             {tab === "libraries" ? (
               <LibrariesTab
                 libraries={data.libraries}
+                driftSnapshots={data.driftSnapshots}
                 primaryHostId={data.primaryHostId}
                 isFetching={overview.isFetching}
                 onRefresh={() => void overview.refetch()}

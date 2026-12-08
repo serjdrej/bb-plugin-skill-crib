@@ -15,12 +15,16 @@ function makeOverviewFixture() {
     defaultAccessMode: "explicit" as const,
     settings: {
       command: "uvx",
-      packageSpec: "skill-crib>=0.2.1,<0.3",
+      packageSpec: "skill-crib>=0.2.2,<0.3",
       requestTimeoutMs: 15_000,
       startupTimeoutMs: 25_000,
       workerIdleTtlMs: 600_000,
       maxWorkers: 8,
       stateHome: "",
+      driftCheckEnabled: false,
+      driftCheckIntervalHours: 24,
+      driftCheckNotify: true,
+      driftCheckTimeoutMs: 180_000,
     },
     libraries: [
       {
@@ -95,8 +99,31 @@ function makeOverviewFixture() {
         inFlight: false,
         queued: 0,
         serverName: "skill-crib",
-        serverVersion: "0.2.1",
+        serverVersion: "0.2.2",
         recentStderr: [],
+      },
+    ],
+    driftSnapshots: [
+      {
+        libraryId: "legal",
+        checkedAt: Date.now() - 120_000,
+        durationMs: 420,
+        exitCode: 3,
+        status: "drift" as const,
+        sources: [
+          {
+            id: "contracts-skill",
+            status: "drift" as const,
+            exitCode: 3,
+            detail: null,
+            lockedRevision: "aaaa111122223333",
+            remoteRevision: "bbbb444455556666",
+          },
+        ],
+        errors: [],
+        parseError: null,
+        timedOut: false,
+        notifiedFingerprint: "contracts-skill:drift:aaaa111122223333->bbbb444455556666",
       },
     ],
   };
@@ -218,7 +245,7 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
     );
 
     await waitFor(() => {
-      expect(workersSlot.getByText("skill-crib@0.2.1")).toBeTruthy();
+      expect(workersSlot.getByText("skill-crib@0.2.2")).toBeTruthy();
     });
 
     fireEvent.click(workersSlot.getByText("Open plugin settings"));
@@ -396,6 +423,22 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
             threadBinding: null,
             projectBinding: null,
           }),
+          skills_catalog: async () => ({
+            libraryId: "legal",
+            skills: [
+              {
+                id: "ru/contracts/nda",
+                name: "NDA Review",
+                description: "Review NDA clauses",
+                skillBytes: 240,
+              },
+            ],
+            unavailableSkillIds: [],
+            scopePrefixes: ["ru", "ru/contracts"],
+            fetchedAt: Date.now(),
+            degradedReason: null,
+            unsupportedVersion: false,
+          }),
           skills_search: async () => ({
             libraryId: "legal",
             skills: [
@@ -517,5 +560,106 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
       expect(globalSection.getByText("global")).toBeTruthy();
     });
     globalSection.lifecycle.unmount();
+  });
+
+  it("renders Explorer v0.2.2 catalog + scope_prefixes chips and LibrariesTab drift details + smart Global doctor", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const navPanel = app.navPanels[0]!;
+    const fixture = makeOverviewFixture();
+
+    // 1) Explorer renders catalog and unfiltered scope_prefixes immediately without typing a query
+    const catalogCalls: Array<{ libraryId: string; scopes?: string[] | null }> = [];
+    const explorerSlot = renderSlot(
+      navPanel,
+      { subPath: "explorer" },
+      {
+        experimental_rpcContract: skillCribRpc,
+        rpc: {
+          overview: async () => fixture,
+          skills_catalog: async (input: { libraryId: string; scopes?: string[] | null }) => {
+            catalogCalls.push(input);
+            return {
+              libraryId: "legal",
+              skills: [
+                {
+                  id: "core/guide",
+                  name: "Core Guide",
+                  description: "Primary drafting guide",
+                  skillBytes: 512,
+                },
+              ],
+              unavailableSkillIds: [],
+              scopePrefixes: ["core", "saas"],
+              fetchedAt: Date.now(),
+              degradedReason: null,
+              unsupportedVersion: false,
+            };
+          },
+        } as never,
+      },
+    );
+
+    await waitFor(() => {
+      expect(explorerSlot.getByText("Core Guide")).toBeTruthy();
+      expect(explorerSlot.getByText("core")).toBeTruthy();
+      expect(explorerSlot.getByText("saas")).toBeTruthy();
+    });
+    expect(catalogCalls).toContainEqual({ libraryId: "legal", scopes: null });
+    explorerSlot.lifecycle.unmount();
+
+    // 2) LibrariesTab shows drift badge, expands sources, and renders smart Global doctor output
+    const libSlot = renderSlot(
+      navPanel,
+      { subPath: "" },
+      {
+        experimental_rpcContract: skillCribRpc,
+        rpc: {
+          overview: async () => fixture,
+          ops_doctor_smart: async () => ({
+            scope: "global",
+            pruned: false,
+            healthy: true,
+            exitCode: 0,
+            stateRootFindings: [],
+            stateRootInputErrors: [],
+            suppressedFalseStaleCount: 1,
+            libraries: [
+              {
+                libraryId: "legal",
+                exitCode: 0,
+                status: "ok",
+                healthy: true,
+                findings: [],
+                inputErrors: [],
+                parseError: null,
+                unsupportedVersion: false,
+                stdout: "",
+                stderr: "",
+                timedOut: false,
+              },
+            ],
+            parseError: null,
+            unsupportedVersion: false,
+            rawStdout: "",
+            rawStderr: "",
+            timedOut: false,
+          }),
+        } as never,
+      },
+    );
+
+    await waitFor(() => {
+      expect(libSlot.getByText(/1 drifted/i)).toBeTruthy();
+    });
+    fireEvent.click(libSlot.getByText(/Drift details/i));
+    await waitFor(() => {
+      expect(libSlot.getByText("contracts-skill")).toBeTruthy();
+    });
+
+    fireEvent.click(libSlot.getByText("Global doctor"));
+    await waitFor(() => {
+      expect(libSlot.getByText(/Suppressed 1 false global index-stale/i)).toBeTruthy();
+    });
+    libSlot.lifecycle.unmount();
   });
 });

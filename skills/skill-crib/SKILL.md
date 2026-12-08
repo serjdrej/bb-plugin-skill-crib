@@ -31,8 +31,9 @@ Library paths live on the BB server host where `skill-crib serve` workers execut
 - `bb skill-crib unbind (--project <id> | --thread <id>) [--library <id>]` — remove a binding or detach one library.
 - `bb skill-crib resolve [--project <id>] [--thread <id>] [--host <hostId>] [--json]` — preview resolved tools, scopes, `expose_skill_root` gating, and instructions.
 - `bb skill-crib index <library-id> [--allow-unavailable] [--aliases <file>] [--lexicon <tag-or-path>]...` — rebuild search index via `skill-crib index` (automatically resets pooled workers for that library on success).
-- `bb skill-crib doctor [<library-id>] [--aliases <file>] [--lexicon <tag-or-path>]... [--prune]` — inspect state health via `skill-crib doctor`.
-- `bb skill-crib check <library-id> [--sources <file>]` — check upstream source drift via `skill-crib check` (exit 0 = up-to-date, exit 3 = drift).
+- `bb skill-crib doctor [<library-id>] [--aliases <file>] [--lexicon <tag-or-path>]... [--prune] [--json]` — run smart structured health checks via `skill-crib doctor --json` (aggregates state root + per-library checks when `<library-id>` is omitted).
+- `bb skill-crib check <library-id> [--sources <file>] [--json]` — check upstream source drift via `skill-crib check --json` (exit 0 = up-to-date, exit 3 = drift) and update stored drift snapshot.
+- `bb skill-crib drift [<library-id>] [--check] [--json]` — inspect cached drift snapshots or trigger immediate checks for libraries with `sourcesPath`.
 - `bb skill-crib status [--ping] [--json]` — inspect settings and active pooled workers.
 - `bb skill-crib restart [<library-id>]` — gracefully restart pooled workers.
 

@@ -3,6 +3,7 @@ import type {
   PluginMentionProviderRegistration,
   PluginMentionSearchContext,
 } from "@get-bb/plugin-sdk";
+import type { SkillCatalogCache } from "./catalog-cache.js";
 import {
   SKILL_MENTION_PROVIDER_ID,
   decodeSkillMentionItemId,
@@ -63,6 +64,7 @@ export interface MentionProviderLogger {
 export interface SkillMentionProviderDependencies {
   store: ConfigStore;
   pool: WorkerPool;
+  catalog?: SkillCatalogCache;
   log: MentionProviderLogger;
   getThreadProjectId: (threadId: string) => Promise<ThreadProjectLookupResult>;
   rememberThreadProject?: (threadId: string, projectId: string) => void;
@@ -373,13 +375,17 @@ export function createSkillMentionProvider(
 
       if (effectiveQuery.length === 0) {
         const bucket = recentByTarget.get(targetCacheKey(target)) ?? [];
-        if (bucket.length === 0) return [];
         const allowedByLib = new Map(targetEntries.map((entry) => [entry.library.id, entry]));
         const items: PluginMentionItem[] = [];
+        const seen = new Set<string>();
+
         for (const rec of bucket) {
           const entry = allowedByLib.get(rec.libraryId);
           if (!entry) continue;
           if (!isSkillInScopes(rec.skillId, entry.scopes)) continue;
+          const dedupeKey = `${rec.libraryId}\0${rec.skillId}`;
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
           items.push({
             id: encodeSkillMentionItemId(target, rec.libraryId, rec.skillId),
             title: rec.title,
@@ -391,8 +397,74 @@ export function createSkillMentionProvider(
             ),
             icon: "Layers",
           });
-          if (items.length >= 10) break;
+          if (items.length >= MAX_SEARCH_RESULTS_TOTAL) return items;
         }
+
+        if (!deps.catalog || ctx.experimental_signal.aborted) {
+          return items;
+        }
+
+        const catalogBudget = AbortSignal.any([
+          ctx.experimental_signal,
+          AbortSignal.timeout(MENTION_SEARCH_BUDGET_MS),
+        ]);
+        const catalogSettled = await Promise.allSettled(
+          targetEntries.map((entry) =>
+            deps.catalog!.getCatalog({
+              libraryId: entry.library.id,
+              libraryPath: entry.library.path,
+              scopes: entry.scopes,
+              signal: catalogBudget,
+            }),
+          ),
+        );
+        if (ctx.experimental_signal.aborted) {
+          return [];
+        }
+
+        const catalogLists: PluginMentionItem[][] = [];
+        for (let i = 0; i < catalogSettled.length; i += 1) {
+          const outcome = catalogSettled[i]!;
+          if (outcome.status !== "fulfilled") continue;
+          const snap = outcome.value;
+          if (snap.skills.length === 0) continue;
+          const mapped: PluginMentionItem[] = [];
+          for (const skill of snap.skills) {
+            const dedupeKey = `${snap.libraryId}\0${skill.id}`;
+            if (seen.has(dedupeKey)) continue;
+            seen.add(dedupeKey);
+            mapped.push({
+              id: encodeSkillMentionItemId(target, snap.libraryId, skill.id),
+              title: skill.name || skill.id,
+              subtitle: buildMentionSubtitle(
+                snap.libraryId,
+                skill.id,
+                skill.description,
+                showLibraryPrefix,
+              ),
+              icon: "Layers",
+            });
+          }
+          if (mapped.length > 0) {
+            catalogLists.push(mapped);
+          }
+        }
+
+        // Round-robin interleave across active libraries after recents.
+        let round = 0;
+        while (items.length < MAX_SEARCH_RESULTS_TOTAL) {
+          let added = false;
+          for (const list of catalogLists) {
+            if (round < list.length) {
+              items.push(list[round]!);
+              added = true;
+              if (items.length >= MAX_SEARCH_RESULTS_TOTAL) break;
+            }
+          }
+          if (!added) break;
+          round += 1;
+        }
+
         return items;
       }
 

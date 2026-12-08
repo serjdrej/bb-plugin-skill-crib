@@ -4,7 +4,9 @@ import type {
   PluginAgentToolResult,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { SkillCatalogCache } from "./src/catalog-cache.js";
 import { createSkillCribCli } from "./src/cli.js";
+import { DriftMonitor } from "./src/drift.js";
 import { buildDynamicInstructions } from "./src/instructions.js";
 import { createSkillMentionProvider, type ThreadProjectLookupResult } from "./src/mentions.js";
 import {
@@ -13,7 +15,7 @@ import {
   type InvocationBuilder,
   type WorkerProfile,
 } from "./src/pool.js";
-import { RPC_TAG_STATE, RPC_TAG_WORKERS, skillCribRpc } from "./src/rpc-contract.js";
+import { RPC_TAG_DRIFT, RPC_TAG_STATE, RPC_TAG_WORKERS, skillCribRpc } from "./src/rpc-contract.js";
 import { createSkillCribRpcHandlers, type StateMutationEvent } from "./src/rpc.js";
 import type { runSkillCribCommand } from "./src/runner.js";
 import {
@@ -38,6 +40,11 @@ import { WorkerError } from "./src/worker.js";
 
 const MAX_THREAD_CACHE = 512;
 
+const pushNotificationSendOutputSchema = z.object({
+  ok: z.literal(true),
+  channels: z.array(z.enum(["web", "desktop", "mobile"])),
+});
+
 export interface SkillCribPluginOptions {
   buildInvocation?: InvocationBuilder;
   runCommand?: typeof runSkillCribCommand;
@@ -58,6 +65,10 @@ function toRuntimeSettings(raw: {
   workerIdleTtlMs: number;
   maxWorkers: number;
   stateHome: string;
+  driftCheckEnabled: boolean;
+  driftCheckIntervalHours: number;
+  driftCheckNotify: boolean;
+  driftCheckTimeoutMs: number;
 }): PluginRuntimeSettings {
   return {
     command: raw.command.trim() || DEFAULT_RUNTIME_SETTINGS.command,
@@ -67,6 +78,10 @@ function toRuntimeSettings(raw: {
     workerIdleTtlMs: raw.workerIdleTtlMs,
     maxWorkers: raw.maxWorkers,
     stateHome: raw.stateHome.trim(),
+    driftCheckEnabled: Boolean(raw.driftCheckEnabled),
+    driftCheckIntervalHours: raw.driftCheckIntervalHours,
+    driftCheckNotify: Boolean(raw.driftCheckNotify),
+    driftCheckTimeoutMs: raw.driftCheckTimeoutMs,
   };
 }
 
@@ -142,12 +157,64 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
             "Expected an empty string or a valid absolute path",
           ),
       },
+      driftCheckEnabled: {
+        type: "boolean",
+        label: "Scheduled drift checks",
+        description: "Periodically run read-only `skill-crib check --json` for registered libraries that configure sources.json.",
+        default: DEFAULT_RUNTIME_SETTINGS.driftCheckEnabled,
+      },
+      driftCheckIntervalHours: {
+        type: "number",
+        label: "Drift check interval (hours)",
+        description: "Minimum hours between automatic drift checks for each library (checked hourly without overlap).",
+        default: DEFAULT_RUNTIME_SETTINGS.driftCheckIntervalHours,
+        experimental_schema: z.number().int().min(1).max(168),
+      },
+      driftCheckNotify: {
+        type: "boolean",
+        label: "Notify on new drift",
+        description: "Send a BB push notification when a scheduled drift check discovers new upstream changes (deduplicated per revision).",
+        default: DEFAULT_RUNTIME_SETTINGS.driftCheckNotify,
+      },
+      driftCheckTimeoutMs: {
+        type: "number",
+        label: "Drift check timeout (ms)",
+        description: "Per-library timeout in milliseconds for `skill-crib check` (increase for libraries with many remote git sources).",
+        default: DEFAULT_RUNTIME_SETTINGS.driftCheckTimeoutMs,
+        experimental_schema: z.number().int().min(10_000).max(600_000),
+      },
     });
 
     let currentSettings = toRuntimeSettings(await settingsHandle.get());
 
     const store = new ConfigStore(bb.storage.kv, bb.log);
     await store.hydrate();
+
+    const catalogCache = new SkillCatalogCache({
+      getSettings: () => currentSettings,
+      runCommand: options?.runCommand,
+    });
+
+    const driftMonitor = new DriftMonitor({
+      kv: bb.storage.kv,
+      store,
+      getSettings: () => currentSettings,
+      log: bb.log,
+      runCommand: options?.runCommand,
+      notifyDrift: async ({ title, body }) => {
+        const res = await bb.sdk.plugins.callRpc({
+          pluginId: "push-notifications",
+          method: "notifications.send",
+          input: { title, body },
+          outputSchema: pushNotificationSendOutputSchema,
+        });
+        return res.channels.length > 0;
+      },
+      onDriftUpdated: () => {
+        bb.rpc.experimental_invalidate([RPC_TAG_DRIFT]);
+      },
+    });
+    await driftMonitor.hydrate();
 
     const pool = new WorkerPool({
       settings: currentSettings,
@@ -254,12 +321,14 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
     const mentionController = createSkillMentionProvider({
       store,
       pool,
+      catalog: catalogCache,
       log: bb.log,
       getThreadProjectId,
       rememberThreadProject,
     });
 
     function notifyStateMutation(event: StateMutationEvent): void {
+      catalogCache.invalidate(event.libraryId);
       mentionController.invalidate({
         libraryId: event.libraryId,
         threadId: event.threadId,
@@ -460,6 +529,8 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       createSkillCribRpcHandlers({
         store,
         pool,
+        catalog: catalogCache,
+        drift: driftMonitor,
         mentions: mentionController,
         getSettings: () => currentSettings,
         getPrimaryHostId,
@@ -469,7 +540,7 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
         runCommand: options?.runCommand,
       }),
       {
-        experimental_description: "Manage skill-crib libraries, bindings, skill browsing, operations, and pooled workers.",
+        experimental_description: "Manage skill-crib libraries, bindings, skill browsing, operations, drift monitoring, and pooled workers.",
       },
     );
 
@@ -478,6 +549,7 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       createSkillCribCli({
         store,
         pool,
+        drift: driftMonitor,
         getSettings: () => currentSettings,
         getPrimaryHostId,
         getThreadInfo: (threadId, signal) => getThreadInfo(threadId, { signal, fresh: true }),
@@ -486,13 +558,19 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       }),
     );
 
+    // 6b. Durable hourly drift-monitor sweep (no-op unless driftCheckEnabled is true).
+    bb.background.schedule("drift-check", "0 * * * *", async () => {
+      await driftMonitor.checkAll({ respectInterval: true });
+    });
+
     // 7. React to live settings edits without requiring plugin reload.
     settingsHandle.onChange((next) => {
       currentSettings = toRuntimeSettings(next);
+      catalogCache.invalidate();
       void pool
         .updateSettings(currentSettings)
         .then(() => {
-          notifyStateMutation({ tags: [RPC_TAG_STATE, RPC_TAG_WORKERS] });
+          notifyStateMutation({ tags: [RPC_TAG_STATE, RPC_TAG_WORKERS, RPC_TAG_DRIFT] });
         })
         .catch((error) => {
           bb.log.warn(
@@ -539,10 +617,12 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       }
     });
 
-    // 9. Dispose all pooled worker processes cleanly on unload/reload/shutdown.
+    // 9. Dispose all background work and pooled worker processes cleanly on unload/reload/shutdown.
     bb.onDispose(async () => {
       threadHostCache.clear();
       threadProjectCache.clear();
+      catalogCache.dispose();
+      driftMonitor.dispose();
       mentionController.invalidate();
       await pool.dispose();
       bb.log.info("disposed");

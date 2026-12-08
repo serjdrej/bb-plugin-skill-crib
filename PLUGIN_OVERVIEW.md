@@ -2,12 +2,12 @@ Attach curated [skill-crib](https://github.com/serjdrej/skill-crib) libraries di
 
 ## What you get
 
-- **Native agent tools & zero-overhead bindings:** `search_skills`, `read_skill`, and `read_skill_resource` plus concise dynamic instructions are exposed only to bound projects or threads.
-- **`@skill` composer mentions:** search skills directly from the composer (bound libraries on bound threads, or all registered libraries when unbound) and inject `read_skill(mode="auto")` context with a 24 KiB safety cap.
-- **Skill Crib UI surfaces:** a dedicated sidebar page for managing libraries, project/thread bindings, live skill exploration, and pooled workers, plus a Thread Info summary section and a thread Skills side-panel tab with one-click `@skill` insertion.
-- **Pooled cross-machine workers & CLI:** persistent `skill-crib serve` stdio workers run on the BB server host beside the libraries (`--expose-skill-root` is gated on same-host execution), paired with the full `bb skill-crib` CLI.
+- **Native agent tools & flexible bindings:** `search_skills`, `read_skill`, and `read_skill_resource` plus concise dynamic instructions stay zero-overhead on unbound projects by default, with an optional global default mode (`bb skill-crib default --all`) and per-project/thread `--disable` opt-outs.
+- **`@skill` composer mentions & v0.2.2 catalog:** search skills directly from the composer (with cached `skill-crib list --json` browsing on empty `@` and `@<lib>:` queries) and inject `read_skill(mode="auto")` context with a 24 KiB safety cap.
+- **Skill Crib UI surfaces:** a dedicated sidebar page for managing libraries, bindings, browseable catalog + `scope_prefixes` chips, smart Global doctor + prune, and pooled workers, plus a Thread Info summary section and a thread Skills side-panel tab with one-click `@skill` insertion.
+- **Scheduled drift monitoring & CLI:** optional durable cron checks (`skill-crib check --json`) with per-library drift badges, deduplicated push notifications on new upstream changes, and the full `bb skill-crib` CLI (`library`, `default`, `bind`, `resolve`, `index`, `doctor`, `check`, `drift`, `status`, `restart`).
 
 ## Requirements
 
-- `uvx` (from [uv](https://docs.astral.sh/uv/)) or an installed `skill-crib` (`>=0.2.1,<0.3`) binary on the BB server host.
+- `uvx` (from [uv](https://docs.astral.sh/uv/)) or an installed `skill-crib` (`>=0.2.2,<0.3`) binary on the BB server host.
 - One or more local skill libraries accessible on the BB server host.
