@@ -222,6 +222,17 @@ export const instructionsNoteSchema = z
   }, `Instructions note must be single-line text (1..${MAX_INSTRUCTIONS_NOTE_CHARS} chars) without control characters`)
   .transform((val) => validateInstructionsNote(val));
 
+export const defaultAccessModeSchema = z.enum(["explicit", "all"]);
+export type DefaultAccessMode = z.infer<typeof defaultAccessModeSchema>;
+
+export const defaultAccessConfigSchema = z
+  .object({
+    mode: defaultAccessModeSchema,
+  })
+  .strict();
+
+export type DefaultAccessConfig = z.infer<typeof defaultAccessConfigSchema>;
+
 export const libraryConfigSchema = z
   .object({
     id: libraryIdSchema,
@@ -236,6 +247,7 @@ export const libraryConfigSchema = z
     defaultAliases: absolutePathSchema.nullable().optional(),
     defaultLexicons: lexiconsArraySchema.optional(),
     defaultInstructionsNote: instructionsNoteSchema.nullable().optional(),
+    defaultExposeSkillRoot: z.boolean().optional(),
     sourcesPath: absolutePathSchema.nullable().optional(),
   })
   .strict();

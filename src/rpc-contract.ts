@@ -7,6 +7,12 @@ export const RPC_TAG_WORKERS = "skill-crib:workers";
 export const fieldOverrideModeSchema = z.enum(["inherit", "override", "clear"]);
 export type FieldOverrideMode = z.infer<typeof fieldOverrideModeSchema>;
 
+export const exposeSkillRootModeSchema = z.enum(["inherit", "on", "off"]);
+export type ExposeSkillRootMode = z.infer<typeof exposeSkillRootModeSchema>;
+
+export const defaultAccessModeSchema = z.enum(["explicit", "all"]);
+export type DefaultAccessMode = z.infer<typeof defaultAccessModeSchema>;
+
 export const libraryDtoSchema = z.object({
   id: z.string(),
   path: z.string(),
@@ -16,6 +22,7 @@ export const libraryDtoSchema = z.object({
   defaultAliases: z.string().nullable(),
   defaultLexicons: z.array(z.string()),
   defaultInstructionsNote: z.string().nullable(),
+  defaultExposeSkillRoot: z.boolean(),
   sourcesPath: z.string().nullable(),
   existsOnDisk: z.boolean(),
   bindingCount: z.number().int(),
@@ -32,6 +39,7 @@ export const bindingEntryDtoSchema = z.object({
   lexicons: z.array(z.string()).nullable(),
   instructionsNoteMode: fieldOverrideModeSchema,
   instructionsNote: z.string().nullable(),
+  exposeSkillRootMode: exposeSkillRootModeSchema,
   exposeSkillRoot: z.boolean(),
 });
 export type BindingEntryDto = z.infer<typeof bindingEntryDtoSchema>;
@@ -114,6 +122,7 @@ export const skillCribRpc = defineRpcContract({
     input: z.object({}),
     output: z.object({
       primaryHostId: z.string().nullable(),
+      defaultAccessMode: defaultAccessModeSchema,
       settings: z.object({
         command: z.string(),
         packageSpec: z.string(),
@@ -139,6 +148,17 @@ export const skillCribRpc = defineRpcContract({
       workers: z.array(workerStatsDtoSchema),
     }),
     tags: () => [RPC_TAG_STATE, RPC_TAG_WORKERS],
+  },
+
+  default_access_set: {
+    experimental_description: "Set global default access mode for sessions without an explicit project or thread binding.",
+    input: z.object({
+      mode: defaultAccessModeSchema,
+    }),
+    output: z.object({
+      previous: defaultAccessModeSchema,
+      mode: defaultAccessModeSchema,
+    }),
   },
 
   library_discover: {
@@ -176,6 +196,7 @@ export const skillCribRpc = defineRpcContract({
       defaultAliases: z.string().nullable().optional(),
       defaultLexicons: z.array(z.string()).nullable().optional(),
       defaultInstructionsNote: z.string().nullable().optional(),
+      defaultExposeSkillRoot: z.boolean().optional(),
       sourcesPath: z.string().nullable().optional(),
     }),
     output: z.object({
@@ -215,11 +236,13 @@ export const skillCribRpc = defineRpcContract({
       lexicons: z.array(z.string()).nullable().optional(),
       instructionsNoteMode: fieldOverrideModeSchema.optional(),
       instructionsNote: z.string().nullable().optional(),
+      exposeSkillRootMode: exposeSkillRootModeSchema.optional(),
       exposeSkillRoot: z.boolean().optional(),
     }),
     output: z.object({
       binding: bindingConfigDtoSchema,
       invalidatedWorkers: z.number().int(),
+      warnings: z.array(z.string()),
     }),
   },
 
@@ -248,7 +271,8 @@ export const skillCribRpc = defineRpcContract({
       projectId: z.string().nullable(),
       threadId: z.string().nullable(),
       bound: z.boolean(),
-      source: z.enum(["project", "thread"]).nullable(),
+      source: z.enum(["project", "thread", "default"]).nullable(),
+      defaultAccessMode: defaultAccessModeSchema,
       targetId: z.string().nullable(),
       disabled: z.boolean(),
       missingLibraryIds: z.array(z.string()),

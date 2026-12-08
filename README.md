@@ -6,7 +6,7 @@ Native BB plugin (`@get-bb/plugin-sdk`) integrating [skill-crib](https://github.
 
 ### Backend & Agent Surface (Phase 1)
 - **Native agent tools (`search_skills`, `read_skill`, `read_skill_resource`):** registered via `bb.agents.registerTool` with flat schemas matching `skill-crib`.
-- **Zero-overhead conditional configuration:** projects and threads without bindings receive `tools: []`, `skills: []`, and `null` instructions.
+- **Zero-overhead by default, optional global access:** by default, projects and threads without bindings receive `tools: []`, `skills: []`, and `null` instructions. Optionally toggle global default access (`bb skill-crib default --all` or in the Bindings UI) so unbound sessions automatically see all registered libraries while project/thread bindings and `--disable` opt-outs still take precedence.
 - **Single- and multi-library bindings:** bind one or multiple libraries to a project or override per thread. Single-library sessions omit `library` for 100% parity with `skill-crib`; multi-library sessions narrow schemas to require `library` from an enum of bound IDs.
 - **Pooled `skill-crib serve` stdio workers:** persistent MCP `2025-11-25` JSON-RPC 2.0 workers keyed by resolved profile, with FIFO serialization, timeouts, crash retry with circuit breaker, LRU cap, idle TTL eviction, and clean disposal.
 - **Cross-machine safety:** `server.ts` runs on the BB server host next to the libraries so remote hosts work seamlessly; `--expose-skill-root` is gated fail-closed on `threadHostId === libraryHostId`.
@@ -38,6 +38,10 @@ bb skill-crib library discover [--import]
 
 # Register or update a library (preserves unspecified fields on update)
 bb skill-crib library add my-lib --path /path/to/library --scope core
+
+# Optional: expose all registered libraries to unbound sessions by default
+bb skill-crib default --all
+bb skill-crib bind --project proj_opt_out --disable
 
 # Bind a library to a project or thread
 bb skill-crib bind --project proj_123 --library my-lib --scope core --instructions-note "Use core guidelines first."

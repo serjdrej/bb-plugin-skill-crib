@@ -33,6 +33,7 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
   }
 
   if (data.disabled) {
+    const isProjectDisabled = data.source === "project";
     return (
       <InfoSection
         label="Skills"
@@ -48,8 +49,8 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
           renderItem={() => (
             <InfoListRow
               leading={<HostIcon name="Layers" className="w-3 h-3" />}
-              name="Disabled for this thread"
-              context="opt-out override"
+              name={isProjectDisabled ? "Disabled for this project" : "Disabled for this thread"}
+              context={isProjectDisabled ? "project opt-out" : "thread opt-out"}
               onSelect={openSkillsTab}
             />
           )}
@@ -93,7 +94,13 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
               name={entry.libraryId}
               title={entry.path}
               context={`${scopeLabel}${rootSuffix}`}
-              trailing={data.source === "thread" ? "override" : undefined}
+              trailing={
+                data.source === "thread"
+                  ? "override"
+                  : data.source === "default"
+                    ? "global"
+                    : undefined
+              }
               onSelect={openSkillsTab}
             />
           );

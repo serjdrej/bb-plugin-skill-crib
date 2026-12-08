@@ -628,6 +628,16 @@
   font-size: 12px;
 }
 
+.sc-notice {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);
+  border-radius: var(--radius, 6px);
+  background: var(--surface-recessed, var(--muted));
+  color: var(--foreground);
+  font-size: 12px;
+}
+
 /* Thread side-panel layout */
 .sc-panel-head {
   flex: none;

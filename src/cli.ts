@@ -33,6 +33,7 @@ import {
   type PluginRuntimeSettings,
 } from "./schema.js";
 import {
+  getAliasesOverrideWarning,
   resolveEffectiveExposeSkillRoot,
   type BindingTarget,
   type ConfigStore,
@@ -115,6 +116,9 @@ function formatLibraryRow(lib: LibraryConfig, bindingCount: number): string {
   if (lib.sourcesPath) {
     parts.push(`sources=${lib.sourcesPath}`);
   }
+  if (lib.defaultExposeSkillRoot) {
+    parts.push("expose_skill_root=default");
+  }
   if (lib.hostId) {
     parts.push(`host=${lib.hostId}`);
   }
@@ -133,7 +137,8 @@ function formatEntrySummary(entry: LibraryBindingEntry): string {
   if (entry.lexicons && entry.lexicons.length > 0) {
     details.push(`lexicons=[${entry.lexicons.join(", ")}]`);
   }
-  if (entry.exposeSkillRoot) details.push("expose_skill_root=on");
+  if (entry.exposeSkillRoot === true) details.push("expose_skill_root=on");
+  else if (entry.exposeSkillRoot === false) details.push("expose_skill_root=off");
   if (entry.instructionsNote) details.push(`note=${JSON.stringify(entry.instructionsNote)}`);
   return details.join(" ");
 }
@@ -270,6 +275,14 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             type: "boolean",
             description: "Clear stored sourcesPath on update",
           },
+          "expose-skill-root": {
+            type: "boolean",
+            description: "Enable --expose-skill-root by default for this library (still gated by same-host check)",
+          },
+          "no-expose-skill-root": {
+            type: "boolean",
+            description: "Disable default --expose-skill-root on update",
+          },
           host: {
             type: "string",
             aliases: ["host-id"],
@@ -288,6 +301,7 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           { kind: "at-most-one", options: ["lexicon", "clear-lexicons"] },
           { kind: "at-most-one", options: ["instructions-note", "clear-instructions-note"] },
           { kind: "at-most-one", options: ["sources", "clear-sources"] },
+          { kind: "at-most-one", options: ["expose-skill-root", "no-expose-skill-root"] },
           { kind: "at-most-one", options: ["host", "clear-host"] },
         ],
         async run(input) {
@@ -347,6 +361,12 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             delete merged.sourcesPath;
           } else if (input.options.sources !== undefined) {
             merged.sourcesPath = input.options.sources;
+          }
+
+          if (input.options["no-expose-skill-root"]) {
+            delete merged.defaultExposeSkillRoot;
+          } else if (input.options["expose-skill-root"]) {
+            merged.defaultExposeSkillRoot = true;
           }
 
           let record: LibraryConfig;
@@ -558,11 +578,58 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             lines.push(`thread:${item.threadId}  ->  ${summary}`);
           }
 
+          const defaultAccessMode = deps.store.getDefaultAccessMode();
+          const defaultLine =
+            defaultAccessMode === "all"
+              ? `Global default: all registered libraries (${deps.store.listLibraries().map((l) => l.id).join(", ") || "none"})`
+              : "Global default: explicit bindings only (zero overhead on unbound projects)";
+
           return reply(
             input.options.json,
-            { projects, threads },
-            lines.length === 0 ? "No bindings configured." : lines.join("\n"),
+            { defaultAccessMode, projects, threads },
+            lines.length === 0
+              ? `${defaultLine}\nNo explicit project or thread bindings configured.`
+              : `${defaultLine}\n${lines.join("\n")}`,
           );
+        },
+      }),
+
+      default: cliCommand({
+        summary: "Inspect or toggle global default access for sessions without explicit bindings",
+        options: {
+          all: {
+            type: "boolean",
+            description: "Expose all registered libraries by default to sessions without an explicit binding",
+          },
+          explicit: {
+            type: "boolean",
+            description: "Require explicit project or thread bindings (zero token overhead on unbound projects)",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        constraints: [{ kind: "at-most-one", options: ["all", "explicit"] }],
+        async run(input) {
+          const libraries = deps.store.listLibraries().map((l) => l.id);
+          if (!input.options.all && !input.options.explicit) {
+            const mode = deps.store.getDefaultAccessMode();
+            const text =
+              mode === "all"
+                ? `Default access: all registered libraries (${libraries.join(", ") || "none registered"}).`
+                : "Default access: explicit bindings only (unbound projects have zero token overhead).";
+            return reply(input.options.json, { mode, libraries }, text);
+          }
+
+          const nextMode = input.options.all ? "all" : "explicit";
+          const { previous, mode } = await deps.store.setDefaultAccessMode(nextMode);
+          if (previous !== mode) {
+            deps.onMutate?.({ tags: [RPC_TAG_STATE] });
+          }
+
+          const text =
+            mode === "all"
+              ? `Enabled global default access to all registered libraries (${libraries.join(", ") || "none registered"}).\nUse \`bb skill-crib bind --project <id> --disable\` to opt specific projects out. Changes apply on next session start/resume.`
+              : "Switched default access back to explicit bindings only.\nChanges apply on next session start/resume.";
+          return reply(input.options.json, { previous, mode, libraries }, text);
         },
       }),
 
@@ -627,13 +694,17 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             type: "boolean",
             description: "Opt-in to expose absolute skill_root when thread host matches library host",
           },
+          "no-expose-skill-root": {
+            type: "boolean",
+            description: "Explicitly disable expose_skill_root for this binding (overrides library defaultExposeSkillRoot)",
+          },
           append: {
             type: "boolean",
             description: "Add/update this library alongside existing bound libraries on the target",
           },
           disable: {
             type: "boolean",
-            description: "Explicitly disable skills on this target (useful to opt one thread out of a project binding)",
+            description: "Explicitly disable skills on this target (useful to opt one thread or project out of inherited/global bindings)",
           },
           json: { type: "boolean", description: "Emit machine-readable JSON" },
         },
@@ -643,6 +714,7 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           { kind: "at-most-one", options: ["aliases", "clear-aliases"] },
           { kind: "at-most-one", options: ["lexicon", "clear-lexicons"] },
           { kind: "at-most-one", options: ["instructions-note", "clear-instructions-note"] },
+          { kind: "at-most-one", options: ["expose-skill-root", "no-expose-skill-root"] },
           { kind: "at-most-one", options: ["disable", "library"] },
           { kind: "at-most-one", options: ["disable", "append"] },
           { kind: "at-most-one", options: ["disable", "scope"] },
@@ -654,6 +726,7 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           { kind: "at-most-one", options: ["disable", "instructions-note"] },
           { kind: "at-most-one", options: ["disable", "clear-instructions-note"] },
           { kind: "at-most-one", options: ["disable", "expose-skill-root"] },
+          { kind: "at-most-one", options: ["disable", "no-expose-skill-root"] },
         ],
         async run(input, ctx) {
           const target = requireTarget(input.options, ctx, "bind");
@@ -669,7 +742,7 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             });
             return reply(
               input.options.json,
-              { target, binding },
+              { target, binding, warnings: [] },
               `Disabled skill-crib bindings for ${target.kind}:${target.id}. Changes apply on next session start/resume.`,
             );
           }
@@ -710,6 +783,8 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             }
             if (input.options["expose-skill-root"]) {
               raw.exposeSkillRoot = true;
+            } else if (input.options["no-expose-skill-root"]) {
+              raw.exposeSkillRoot = false;
             }
             entry = libraryBindingEntrySchema.parse(raw);
           } catch (error) {
@@ -739,11 +814,20 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
           });
 
+          const boundLib = deps.store.getLibrary(entry.library);
+          const aliasWarning = boundLib ? getAliasesOverrideWarning(boundLib, entry) : null;
+          const warnings = aliasWarning ? [aliasWarning] : [];
+
           const summary = result.binding.entries.map(formatEntrySummary).join(" | ");
+          const textLines = [
+            `Bound ${target.kind}:${target.id} -> ${summary}.`,
+            ...warnings.map((w) => `Warning: ${w}`),
+            "Changes take effect when the provider session next starts or resumes.",
+          ];
           return reply(
             input.options.json,
-            { target, binding: result.binding },
-            `Bound ${target.kind}:${target.id} -> ${summary}.\nChanges take effect when the provider session next starts or resumes.`,
+            { target, binding: result.binding, warnings },
+            textLines.join("\n"),
           );
         },
       }),
@@ -887,6 +971,7 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             threadId,
             bound: activeEntries.length > 0,
             source: resolved?.source ?? null,
+            defaultAccessMode: deps.store.getDefaultAccessMode(),
             disabled: resolved?.disabled ?? false,
             missingLibraryIds: resolved?.missingLibraryIds ?? [],
             tools: tools.map((t) => t.name),
@@ -902,7 +987,9 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
               resolved?.disabled
                 ? `disabled (${resolved.source}:${resolved.targetId})`
                 : activeEntries.length > 0
-                  ? `bound via ${resolved!.source}:${resolved!.targetId} (${boundIds.join(", ")})`
+                  ? resolved!.source === "default"
+                    ? `bound via default (${boundIds.join(", ")})`
+                    : `bound via ${resolved!.source}:${resolved!.targetId} (${boundIds.join(", ")})`
                   : "unbound (tools: [], skills: [], instructions: null)"
             }`,
           ];
@@ -974,6 +1061,13 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
 
           const invocation = buildSkillCribInvocation(deps.getSettings(), args);
           const res = await execCommand(invocation, { signal: ctx.signal, timeoutMs: 120_000 });
+          if (res.exitCode === 0) {
+            const closed = await deps.pool.invalidateLibrary(lib.id);
+            deps.onMutate?.({
+              tags: closed > 0 ? [RPC_TAG_WORKERS] : [],
+              libraryId: lib.id,
+            });
+          }
           return formatOneShotResult("index", res, input.options.json);
         },
       }),
@@ -1111,9 +1205,11 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           const pings = input.options.ping ? await deps.pool.pingAll(ctx.signal) : null;
           const pingByKey = new Map((pings ?? []).map((p) => [p.profileKey, p]));
 
+          const defaultAccessMode = deps.store.getDefaultAccessMode();
           const payload = {
             settings,
             primaryHostId,
+            defaultAccessMode,
             counts: {
               libraries: libraries.length,
               projectBindings: projectBindings.length,
@@ -1129,6 +1225,7 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           const lines = [
             `Runner: ${settings.command}${settings.packageSpec ? ` (${settings.packageSpec})` : ""}`,
             `Primary host: ${primaryHostId ?? "(unknown)"}`,
+            `Default access: ${defaultAccessMode === "all" ? "all registered libraries" : "explicit bindings only"}`,
             `Libraries: ${libraries.length} | Project bindings: ${projectBindings.length} | Thread bindings: ${threadBindings.length}`,
             `Active workers: ${workers.length} / ${settings.maxWorkers}`,
           ];

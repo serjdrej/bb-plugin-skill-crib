@@ -12,6 +12,7 @@ afterEach(() => {
 function makeOverviewFixture() {
   return {
     primaryHostId: "host_server",
+    defaultAccessMode: "explicit" as const,
     settings: {
       command: "uvx",
       packageSpec: "skill-crib>=0.2.1,<0.3",
@@ -31,6 +32,7 @@ function makeOverviewFixture() {
         defaultAliases: null,
         defaultLexicons: ["ru"],
         defaultInstructionsNote: null,
+        defaultExposeSkillRoot: true,
         sourcesPath: "/srv/legal/sources.json",
         existsOnDisk: true,
         bindingCount: 2,
@@ -52,6 +54,7 @@ function makeOverviewFixture() {
               lexicons: null,
               instructionsNoteMode: "inherit" as const,
               instructionsNote: null,
+              exposeSkillRootMode: "inherit" as const,
               exposeSkillRoot: false,
             },
           ],
@@ -72,6 +75,7 @@ function makeOverviewFixture() {
               lexicons: null,
               instructionsNoteMode: "inherit" as const,
               instructionsNote: null,
+              exposeSkillRootMode: "inherit" as const,
               exposeSkillRoot: false,
             },
           ],
@@ -240,6 +244,7 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
             threadId: "thr_u",
             bound: false,
             source: null,
+            defaultAccessMode: "explicit" as const,
             targetId: null,
             disabled: false,
             missingLibraryIds: [],
@@ -271,6 +276,7 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
             threadId: "thr_b",
             bound: true,
             source: "project" as const,
+            defaultAccessMode: "explicit" as const,
             targetId: "proj_b",
             disabled: false,
             missingLibraryIds: [],
@@ -332,6 +338,7 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
             threadId: "thr_1",
             bound: true,
             source: "project" as const,
+            defaultAccessMode: "explicit" as const,
             targetId: "proj_live",
             disabled: false,
             missingLibraryIds: [],
@@ -365,6 +372,7 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
             threadId: "thr_1",
             bound: true,
             source: "project" as const,
+            defaultAccessMode: "explicit" as const,
             targetId: "proj_live",
             disabled: false,
             missingLibraryIds: [],
@@ -429,5 +437,85 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
       }),
     );
     visibleSlot.lifecycle.unmount();
+  });
+
+  it("toggles global default access from BindingsTab and renders global label in ThreadInfoSection", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const navPanel = app.navPanels[0]!;
+    const section = app.threadInfoSections[0]!;
+    const fixture = makeOverviewFixture();
+    const setModes: string[] = [];
+
+    const bindSlot = renderSlot(
+      navPanel,
+      { subPath: "bindings" },
+      {
+        experimental_rpcContract: skillCribRpc,
+        rpc: {
+          overview: async () => fixture,
+          default_access_set: async (input: { mode: "explicit" | "all" }) => {
+            setModes.push(input.mode);
+            return { previous: "explicit" as const, mode: input.mode };
+          },
+        } as never,
+        sdk: {
+          projects: { list: async () => [] },
+        },
+      },
+    );
+
+    await waitFor(() => {
+      expect(bindSlot.getByText("Global default access")).toBeTruthy();
+    });
+    fireEvent.click(bindSlot.getByText("All libraries"));
+    await waitFor(() => {
+      expect(setModes).toEqual(["all"]);
+    });
+    bindSlot.lifecycle.unmount();
+
+    const globalSection = renderSlot(
+      section,
+      { threadId: "thr_g", projectId: "proj_g", environment: null },
+      {
+        experimental_rpcContract: skillCribRpc,
+        rpc: {
+          binding_resolve: async () => ({
+            projectId: "proj_g",
+            threadId: "thr_g",
+            bound: true,
+            source: "default" as const,
+            defaultAccessMode: "all" as const,
+            targetId: null,
+            disabled: false,
+            missingLibraryIds: [],
+            tools: ["search_skills", "read_skill", "read_skill_resource"],
+            skills: ["skill-crib"],
+            instructions: "Use skills.",
+            entries: [
+              {
+                libraryId: "legal",
+                path: "/srv/legal",
+                scopes: null,
+                aliases: null,
+                lexicons: ["ru"],
+                instructionsNote: null,
+                exposeSkillRootRequested: true,
+                effectiveExposeSkillRoot: true,
+                libraryHostId: "host_server",
+                threadHostId: "host_server",
+              },
+            ],
+            threadBinding: null,
+            projectBinding: null,
+          }),
+        } as never,
+      },
+    );
+
+    await waitFor(() => {
+      expect(globalSection.getByText("legal")).toBeTruthy();
+      expect(globalSection.getByText("global")).toBeTruthy();
+    });
+    globalSection.lifecycle.unmount();
   });
 });

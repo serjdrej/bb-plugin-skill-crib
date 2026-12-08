@@ -26,6 +26,7 @@ interface LibraryFormState {
   defaultAliases: string;
   defaultLexicons: string;
   defaultInstructionsNote: string;
+  defaultExposeSkillRoot: boolean;
   sourcesPath: string;
   hostId: string;
   original: LibraryDto | null;
@@ -41,6 +42,7 @@ function emptyForm(): LibraryFormState {
     defaultAliases: "",
     defaultLexicons: "",
     defaultInstructionsNote: "",
+    defaultExposeSkillRoot: false,
     sourcesPath: "",
     hostId: "",
     original: null,
@@ -57,6 +59,7 @@ function formFromLibrary(lib: LibraryDto): LibraryFormState {
     defaultAliases: lib.defaultAliases ?? "",
     defaultLexicons: lib.defaultLexicons.join(", "),
     defaultInstructionsNote: lib.defaultInstructionsNote ?? "",
+    defaultExposeSkillRoot: lib.defaultExposeSkillRoot,
     sourcesPath: lib.sourcesPath ?? "",
     hostId: lib.hostId ?? "",
     original: lib,
@@ -213,6 +216,7 @@ export function LibrariesTab({
         defaultAliases?: string | null;
         defaultLexicons?: string[] | null;
         defaultInstructionsNote?: string | null;
+        defaultExposeSkillRoot?: boolean;
         sourcesPath?: string | null;
         hostId?: string | null;
       } = { id, path };
@@ -231,6 +235,10 @@ export function LibrariesTab({
 
       if (trimmedNote) payload.defaultInstructionsNote = trimmedNote;
       else if (form.mode === "edit") payload.defaultInstructionsNote = null;
+
+      if (form.defaultExposeSkillRoot || form.mode === "edit") {
+        payload.defaultExposeSkillRoot = form.defaultExposeSkillRoot;
+      }
 
       if (trimmedSources) payload.sourcesPath = trimmedSources;
       else if (form.mode === "edit") payload.sourcesPath = null;
@@ -382,6 +390,9 @@ export function LibrariesTab({
                     <Badge tone={lib.bindingCount > 0 ? "accent" : "neutral"}>
                       {lib.bindingCount} {lib.bindingCount === 1 ? "binding" : "bindings"}
                     </Badge>
+                    {lib.defaultExposeSkillRoot ? (
+                      <Badge tone="warn">root default</Badge>
+                    ) : null}
                     {lib.hostId ? <Badge>{lib.hostId}</Badge> : null}
                   </div>
                   <div className="sc-mono sc-subtle">{lib.path}</div>
@@ -663,6 +674,20 @@ export function LibrariesTab({
                 setForm((prev) => ({ ...prev, defaultInstructionsNote: e.target.value }))
               }
             />
+          </label>
+
+          <label className="sc-check">
+            <input
+              type="checkbox"
+              checked={form.defaultExposeSkillRoot}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, defaultExposeSkillRoot: e.target.checked }))
+              }
+            />
+            <span>
+              Enable <code>--expose-skill-root</code> by default (active only when thread host
+              matches library host)
+            </span>
           </label>
         </div>
       </ModalDialog>

@@ -389,4 +389,62 @@ describe("@skill mention provider end-to-end", () => {
       await harness.lifecycle.dispose();
     }
   });
+
+  it("searches all libraries in global default mode and suppresses mentions when a project is disabled", async () => {
+    const tracker = experimental_trackChildProcesses();
+    const { bb, harness, plugin } = createHarness({
+      threadProjectById: { thr_on: "proj_on", thr_off: "proj_off" },
+    });
+    await plugin(bb);
+
+    try {
+      const provider = harness.registrations.mentionProviders.find((p) => p.id === "skill")!;
+      await harness.behavior.runCli([
+        "library",
+        "add",
+        "legal",
+        "--path",
+        "/srv/legal",
+        "--expose-skill-root",
+      ]);
+      await harness.behavior.runCli(["default", "--all"]);
+      await harness.behavior.runCli(["bind", "--project", "proj_off", "--disable"]);
+
+      const enabledHits = await provider.search({
+        trigger: "@",
+        query: "guide",
+        projectId: "proj_on",
+        threadId: "thr_on",
+        experimental_signal: new AbortController().signal,
+      });
+      expect(enabledHits.length).toBeGreaterThan(0);
+
+      // Mention resolve still never exposes skill_root even when library defaultExposeSkillRoot is true
+      const resolved = await provider.resolve(enabledHits[0]!.id);
+      expect(resolved.context).not.toContain("/srv/legal");
+
+      // Project-level disable suppresses search and refuses resolve
+      const disabledHits = await provider.search({
+        trigger: "@",
+        query: "guide",
+        projectId: "proj_off",
+        threadId: "thr_off",
+        experimental_signal: new AbortController().signal,
+      });
+      expect(disabledHits).toEqual([]);
+      const disabledId = encodeSkillMentionItemId(
+        { kind: "thread", threadId: "thr_off" },
+        "legal",
+        "core/guide",
+      );
+      await expect(provider.resolve(disabledId)).rejects.toThrow(/disabled/i);
+
+      await harness.lifecycle.dispose();
+      await tracker.waitForExit();
+      expect(tracker.running()).toHaveLength(0);
+    } finally {
+      await harness.lifecycle.dispose();
+      tracker.dispose();
+    }
+  });
 });

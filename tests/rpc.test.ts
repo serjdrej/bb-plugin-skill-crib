@@ -325,4 +325,111 @@ describe("skill-crib live RPC contract & invalidation", () => {
 
     await harness.lifecycle.dispose();
   });
+
+  it("supports default_access_set, library defaultExposeSkillRoot, aliases mismatch warnings, and auto-invalidates workers on ops_index", async () => {
+    const tracker = experimental_trackChildProcesses();
+    const { bb, harness, plugin } = createHarness({
+      runCommand: async () => ({
+        exitCode: 0,
+        status: "ok",
+        stdout: "ok\n",
+        stderr: "",
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: false,
+      }),
+    });
+    await plugin(bb);
+
+    try {
+      await harness.behavior.callRpc("library_upsert", {
+        id: "legal",
+        path: "/srv/legal",
+        defaultAliases: "/srv/legal/aliases.json",
+        defaultExposeSkillRoot: true,
+      });
+
+      const toggled = (await harness.behavior.callRpc("default_access_set", {
+        mode: "all",
+      })) as { previous: string; mode: string };
+      expect(toggled).toEqual({ previous: "explicit", mode: "all" });
+
+      const overview = (await harness.behavior.callRpc("overview", {})) as {
+        defaultAccessMode: string;
+        libraries: Array<{ id: string; defaultExposeSkillRoot: boolean }>;
+      };
+      expect(overview.defaultAccessMode).toBe("all");
+      expect(overview.libraries[0]!.defaultExposeSkillRoot).toBe(true);
+
+      const resolved = (await harness.behavior.callRpc("binding_resolve", {
+        projectId: "proj_unbound",
+        hostId: "host_server",
+      })) as {
+        bound: boolean;
+        source: string | null;
+        defaultAccessMode: string;
+        entries: Array<{ libraryId: string; effectiveExposeSkillRoot: boolean }>;
+      };
+      expect(resolved.bound).toBe(true);
+      expect(resolved.source).toBe("default");
+      expect(resolved.defaultAccessMode).toBe("all");
+      expect(resolved.entries[0]!.effectiveExposeSkillRoot).toBe(true);
+
+      // Warm up a worker via skills_search, then run ops_index -> worker should be automatically closed
+      await harness.behavior.callRpc("skills_search", {
+        libraryId: "legal",
+        query: "nda",
+      });
+      const beforeIdx = (await harness.behavior.callRpc("overview", {})) as {
+        workers: unknown[];
+      };
+      expect(beforeIdx.workers).toHaveLength(1);
+
+      const idxRes = (await harness.behavior.callRpc("ops_index", {
+        libraryId: "legal",
+      })) as { exitCode: number };
+      expect(idxRes.exitCode).toBe(0);
+
+      const afterIdx = (await harness.behavior.callRpc("overview", {})) as {
+        workers: unknown[];
+      };
+      expect(afterIdx.workers).toHaveLength(0);
+
+      // Binding with a different aliases path returns a non-blocking index-stale warning
+      const bindRes = (await harness.behavior.callRpc("binding_bind", {
+        targetKind: "project",
+        targetId: "proj_custom",
+        library: "legal",
+        aliasesMode: "override",
+        aliases: "/srv/other/aliases.json",
+        exposeSkillRootMode: "off",
+      })) as {
+        binding: { entries: Array<{ exposeSkillRootMode: string; exposeSkillRoot: boolean }> };
+        warnings: string[];
+      };
+      expect(bindRes.warnings).toHaveLength(1);
+      expect(bindRes.warnings[0]).toMatch(/index-stale/);
+      expect(bindRes.binding.entries[0]!.exposeSkillRootMode).toBe("off");
+      expect(bindRes.binding.entries[0]!.exposeSkillRoot).toBe(false);
+
+      // Legacy boolean `exposeSkillRoot: false` without `exposeSkillRootMode` also maps to "off"
+      const legacyFalse = (await harness.behavior.callRpc("binding_bind", {
+        targetKind: "project",
+        targetId: "proj_legacy_false",
+        library: "legal",
+        exposeSkillRoot: false,
+      })) as {
+        binding: { entries: Array<{ exposeSkillRootMode: string; exposeSkillRoot: boolean }> };
+      };
+      expect(legacyFalse.binding.entries[0]!.exposeSkillRootMode).toBe("off");
+      expect(legacyFalse.binding.entries[0]!.exposeSkillRoot).toBe(false);
+
+      await harness.lifecycle.dispose();
+      await tracker.waitForExit();
+      expect(tracker.running()).toHaveLength(0);
+    } finally {
+      await harness.lifecycle.dispose();
+      tracker.dispose();
+    }
+  });
 });

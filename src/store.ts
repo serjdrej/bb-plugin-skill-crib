@@ -1,8 +1,11 @@
 import type { PluginStorage } from "@get-bb/plugin-sdk";
 import {
   bindingConfigSchema,
+  defaultAccessConfigSchema,
+  defaultAccessModeSchema,
   libraryConfigSchema,
   type BindingConfig,
+  type DefaultAccessMode,
   type LibraryBindingEntry,
   type LibraryConfig,
 } from "./schema.js";
@@ -10,6 +13,7 @@ import {
 const LIBRARY_PREFIX = "library:";
 const PROJECT_BINDING_PREFIX = "binding:project:";
 const THREAD_BINDING_PREFIX = "binding:thread:";
+const DEFAULT_ACCESS_KEY = "config:default_access";
 
 export type BindingTarget =
   | { kind: "project"; id: string }
@@ -25,8 +29,8 @@ export interface ResolvedLibraryEntry {
 }
 
 export interface ResolvedBinding {
-  source: "project" | "thread";
-  targetId: string;
+  source: "project" | "thread" | "default";
+  targetId: string | null;
   disabled: boolean;
   entries: ResolvedLibraryEntry[];
   missingLibraryIds: string[];
@@ -63,6 +67,19 @@ function bindingKvKey(target: BindingTarget): string {
   return target.kind === "project"
     ? `${PROJECT_BINDING_PREFIX}${target.id}`
     : `${THREAD_BINDING_PREFIX}${target.id}`;
+}
+
+export function getAliasesOverrideWarning(
+  library: LibraryConfig,
+  entry: LibraryBindingEntry,
+): string | null {
+  if (entry.aliases === undefined) return null;
+  const libAliases = library.defaultAliases ?? null;
+  if (entry.aliases === libAliases) return null;
+  return (
+    `Binding aliases for "${library.id}" differ from library defaultAliases. ` +
+    "skill-crib maintains one shared index.json per library, so mismatched aliases trigger index-stale fallback."
+  );
 }
 
 export function resolveEffectiveExposeSkillRoot(args: {
@@ -109,7 +126,10 @@ export function mergeLibraryEntry(
     aliases,
     lexicons,
     instructionsNote,
-    exposeSkillRootRequested: Boolean(entry.exposeSkillRoot),
+    exposeSkillRootRequested:
+      entry.exposeSkillRoot === undefined
+        ? Boolean(library.defaultExposeSkillRoot)
+        : entry.exposeSkillRoot,
   };
 }
 
@@ -119,6 +139,7 @@ export class ConfigStore {
   private readonly libraries = new Map<string, LibraryConfig>();
   private readonly projectBindings = new Map<string, BindingConfig>();
   private readonly threadBindings = new Map<string, BindingConfig>();
+  private defaultAccessMode: DefaultAccessMode = "explicit";
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(kv: PluginStorage["kv"], log: ConfigStoreLogger) {
@@ -126,17 +147,28 @@ export class ConfigStore {
     this.log = log;
   }
 
-  /** Hydrates all persisted libraries and bindings into synchronous in-memory Maps. */
+  /** Hydrates all persisted libraries, bindings, and global defaults into synchronous in-memory state. */
   async hydrate(): Promise<void> {
     this.libraries.clear();
     this.projectBindings.clear();
     this.threadBindings.clear();
+    this.defaultAccessMode = "explicit";
 
-    const [libKeys, projKeys, threadKeys] = await Promise.all([
+    const [libKeys, projKeys, threadKeys, rawDefaultAccess] = await Promise.all([
       this.kv.list(LIBRARY_PREFIX),
       this.kv.list(PROJECT_BINDING_PREFIX),
       this.kv.list(THREAD_BINDING_PREFIX),
+      this.kv.get<unknown>(DEFAULT_ACCESS_KEY),
     ]);
+
+    if (rawDefaultAccess !== undefined && rawDefaultAccess !== null) {
+      const parsedDefault = defaultAccessConfigSchema.safeParse(rawDefaultAccess);
+      if (parsedDefault.success) {
+        this.defaultAccessMode = parsedDefault.data.mode;
+      } else {
+        this.log.warn(`Skipping invalid persisted default access record ${JSON.stringify(DEFAULT_ACCESS_KEY)}`);
+      }
+    }
 
     const [libValues, projValues, threadValues] = await Promise.all([
       Promise.all(libKeys.map(async (key) => ({ key, value: await this.kv.get<unknown>(key) }))),
@@ -188,6 +220,10 @@ export class ConfigStore {
 
   // --- Synchronous reads (safe for configure & contributeInstructions) ---
 
+  getDefaultAccessMode(): DefaultAccessMode {
+    return this.defaultAccessMode;
+  }
+
   getLibrary(id: string): LibraryConfig | null {
     return this.libraries.get(id) ?? null;
   }
@@ -230,7 +266,8 @@ export class ConfigStore {
 
   /**
    * Synchronously resolves the active binding for `{ threadId, projectId }`.
-   * Precedence: thread binding (including explicit `disabled: true`) > project binding > unbound (`null`).
+   * Precedence: thread binding (including `disabled: true`) > project binding (including `disabled: true`)
+   * > global default (`all` registered libraries when enabled) > unbound (`null`).
    */
   resolveBinding(context: {
     threadId?: string | null;
@@ -247,6 +284,19 @@ export class ConfigStore {
     if (projectId && this.projectBindings.has(projectId)) {
       const binding = this.projectBindings.get(projectId)!;
       return this.materialize("project", projectId, binding);
+    }
+
+    if (this.defaultAccessMode === "all") {
+      const allLibraries = this.listLibraries();
+      if (allLibraries.length > 0) {
+        return {
+          source: "default",
+          targetId: null,
+          disabled: false,
+          entries: allLibraries.map((lib) => mergeLibraryEntry(lib, { library: lib.id })),
+          missingLibraryIds: [],
+        };
+      }
     }
 
     return null;
@@ -288,6 +338,18 @@ export class ConfigStore {
   }
 
   // --- Serialized mutations ---
+
+  setDefaultAccessMode(
+    mode: DefaultAccessMode,
+  ): Promise<{ previous: DefaultAccessMode; mode: DefaultAccessMode }> {
+    const parsed = defaultAccessModeSchema.parse(mode);
+    return this.runExclusive(async () => {
+      const previous = this.defaultAccessMode;
+      await this.kv.set(DEFAULT_ACCESS_KEY, { mode: parsed });
+      this.defaultAccessMode = parsed;
+      return { previous, mode: parsed };
+    });
+  }
 
   upsertLibrary(input: LibraryConfig): Promise<{ previous: LibraryConfig | null; library: LibraryConfig }> {
     const parsed = libraryConfigSchema.parse(input);

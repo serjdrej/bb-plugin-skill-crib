@@ -658,4 +658,157 @@ describe("bb-plugin-skill-crib end-to-end via createFakePluginHost", () => {
       tracker.dispose();
     }
   });
+
+  it("exposes all libraries globally via `default --all`, honors library defaultExposeSkillRoot with host gating, and resets workers on `index`", async () => {
+    const tracker = experimental_trackChildProcesses();
+    const { bb, harness, plugin } = createHarness({
+      threadHostById: {
+        thr_local: "host_server",
+        thr_remote: "host_remote",
+      },
+      runCommand: async () => ({
+        exitCode: 0,
+        status: "ok",
+        stdout: "ok\n",
+        stderr: "",
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: false,
+      }),
+    });
+    await plugin(bb);
+
+    try {
+      await harness.behavior.runCli([
+        "library",
+        "add",
+        "legal",
+        "--path",
+        "/srv/legal",
+        "--expose-skill-root",
+      ]);
+      await harness.behavior.runCli([
+        "library",
+        "add",
+        "design",
+        "--path",
+        "/srv/design",
+        "--aliases",
+        "/srv/design/aliases.json",
+      ]);
+
+      // Before enabling global default: unbound session gets zero tools
+      const unboundCtx = makePluginAgentConfigurationContext({
+        thread: { id: "thr_local" },
+        project: { id: "proj_any" },
+        host: { id: "host_server" },
+      });
+      expect((await harness.behavior.resolveAgentConfiguration(unboundCtx)).tools).toEqual([]);
+
+      // Enable global default
+      const defOn = await harness.behavior.runCli(["default", "--all", "--json"]);
+      expect(defOn.exitCode).toBe(0);
+      expect(JSON.parse(defOn.stdout).mode).toBe("all");
+
+      // Unbound session now gets all 3 tools with library enum ["design", "legal"]
+      const globalCfg = await harness.behavior.resolveAgentConfiguration(unboundCtx);
+      expect(globalCfg.tools).toHaveLength(3);
+      expect(globalCfg.skills).toEqual(["skill-crib"]);
+      const searchSchema = globalCfg.tools[0]!.inputSchema as {
+        properties?: { library?: { enum?: string[] } };
+      };
+      expect(searchSchema.properties?.library?.enum).toEqual(["design", "legal"]);
+
+      // Same-host read_skill on legal exposes skill_root via library defaultExposeSkillRoot; design does not
+      const legalRead = (await harness.behavior.callAgentTool(
+        "read_skill",
+        { library: "legal", skill_id: "core/guide" },
+        { threadId: "thr_local", projectId: "proj_any" },
+      )) as { isError?: boolean; content: Array<{ type: string; text: string }> };
+      expect(legalRead.isError).toBe(false);
+      expect(JSON.parse(legalRead.content[0]!.text).skill_root).toBe("/srv/legal/core/guide");
+
+      // Remote host still gates off skill_root even when library defaultExposeSkillRoot is true
+      const remoteRead = (await harness.behavior.callAgentTool(
+        "read_skill",
+        { library: "legal", skill_id: "core/guide" },
+        { threadId: "thr_remote", projectId: "proj_any" },
+      )) as { isError?: boolean; content: Array<{ type: string; text: string }> };
+      expect(remoteRead.isError).toBe(false);
+      expect(JSON.parse(remoteRead.content[0]!.text).skill_root).toBeUndefined();
+
+      // `bb skill-crib index legal` resets active workers for legal automatically
+      const statusBefore = JSON.parse(
+        (await harness.behavior.runCli(["status", "--json"])).stdout,
+      );
+      expect(statusBefore.defaultAccessMode).toBe("all");
+      expect(statusBefore.workers.some((w: { libraryId: string }) => w.libraryId === "legal")).toBe(
+        true,
+      );
+
+      const indexRes = await harness.behavior.runCli(["index", "legal", "--json"]);
+      expect(indexRes.exitCode).toBe(0);
+      const statusAfter = JSON.parse(
+        (await harness.behavior.runCli(["status", "--json"])).stdout,
+      );
+      expect(statusAfter.workers.some((w: { libraryId: string }) => w.libraryId === "legal")).toBe(
+        false,
+      );
+
+      // Project opt-out disable overrides global default and returns warnings: [] in JSON
+      const disableProj = await harness.behavior.runCli([
+        "bind",
+        "--project",
+        "proj_any",
+        "--disable",
+        "--json",
+      ]);
+      expect(disableProj.exitCode).toBe(0);
+      expect(JSON.parse(disableProj.stdout).warnings).toEqual([]);
+      expect((await harness.behavior.resolveAgentConfiguration(unboundCtx)).tools).toEqual([]);
+
+      // CLI --no-expose-skill-root overrides library defaultExposeSkillRoot on bind and clears it on library add
+      const noRootBind = await harness.behavior.runCli([
+        "bind",
+        "--project",
+        "proj_no_root",
+        "--library",
+        "legal",
+        "--no-expose-skill-root",
+        "--json",
+      ]);
+      expect(noRootBind.exitCode).toBe(0);
+      expect(JSON.parse(noRootBind.stdout).binding.entries[0].exposeSkillRoot).toBe(false);
+
+      const clearLibRoot = await harness.behavior.runCli([
+        "library",
+        "add",
+        "legal",
+        "--no-expose-skill-root",
+        "--json",
+      ]);
+      expect(clearLibRoot.exitCode).toBe(0);
+      expect(JSON.parse(clearLibRoot.stdout).library.defaultExposeSkillRoot).toBeUndefined();
+
+      // Aliases mismatch warning on CLI bind
+      const bindWarn = await harness.behavior.runCli([
+        "bind",
+        "--project",
+        "proj_warn",
+        "--library",
+        "design",
+        "--clear-aliases",
+        "--json",
+      ]);
+      expect(bindWarn.exitCode).toBe(0);
+      expect(JSON.parse(bindWarn.stdout).warnings[0]).toMatch(/index-stale/);
+
+      await harness.lifecycle.dispose();
+      await tracker.waitForExit();
+      expect(tracker.running()).toHaveLength(0);
+    } finally {
+      await harness.lifecycle.dispose();
+      tracker.dispose();
+    }
+  });
 });

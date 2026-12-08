@@ -23,13 +23,14 @@ Library paths live on the BB server host where `skill-crib serve` workers execut
 
 - `bb skill-crib library list [--json]` — list registered libraries.
 - `bb skill-crib library discover [--import] [--json]` — read-only inspection of `~/.skill-crib/config.json`.
-- `bb skill-crib library add <id> [--path <dir>] [--scope <prefix> | --clear-scopes] [--aliases <file> | --clear-aliases] [--lexicon <tag-or-path> | --clear-lexicons] [--instructions-note <text> | --clear-instructions-note] [--sources <file> | --clear-sources] [--host <hostId> | --clear-host]` — register or update a library (preserves unspecified fields on update; `--path` is required when creating).
+- `bb skill-crib library add <id> [--path <dir>] [--scope <prefix> | --clear-scopes] [--aliases <file> | --clear-aliases] [--lexicon <tag-or-path> | --clear-lexicons] [--instructions-note <text> | --clear-instructions-note] [--sources <file> | --clear-sources] [--expose-skill-root | --no-expose-skill-root] [--host <hostId> | --clear-host]` — register or update a library (preserves unspecified fields on update; `--path` is required when creating).
 - `bb skill-crib library remove <id> [--force]` — remove a library.
-- `bb skill-crib bindings [--project <id> | --thread <id>] [--json]` — inspect bindings.
-- `bb skill-crib bind (--project <id> | --thread <id>) (--library <id> [--scope <prefix> | --clear-scopes] [--aliases <file> | --clear-aliases] [--lexicon <tag-or-path> | --clear-lexicons] [--instructions-note <text> | --clear-instructions-note] [--expose-skill-root] [--append] | --disable)` — bind/override scopes or opt a thread out.
+- `bb skill-crib default [--all | --explicit] [--json]` — inspect or toggle global default access for sessions without an explicit project or thread binding (`--all` exposes every registered library by default; `--explicit` restores zero-overhead opt-in).
+- `bb skill-crib bindings [--project <id> | --thread <id>] [--json]` — inspect global default mode and explicit bindings.
+- `bb skill-crib bind (--project <id> | --thread <id>) (--library <id> [--scope <prefix> | --clear-scopes] [--aliases <file> | --clear-aliases] [--lexicon <tag-or-path> | --clear-lexicons] [--instructions-note <text> | --clear-instructions-note] [--expose-skill-root | --no-expose-skill-root] [--append] | --disable)` — bind/override scopes or opt a project/thread out.
 - `bb skill-crib unbind (--project <id> | --thread <id>) [--library <id>]` — remove a binding or detach one library.
 - `bb skill-crib resolve [--project <id>] [--thread <id>] [--host <hostId>] [--json]` — preview resolved tools, scopes, `expose_skill_root` gating, and instructions.
-- `bb skill-crib index <library-id> [--allow-unavailable] [--aliases <file>] [--lexicon <tag-or-path>]...` — rebuild search index via `skill-crib index`.
+- `bb skill-crib index <library-id> [--allow-unavailable] [--aliases <file>] [--lexicon <tag-or-path>]...` — rebuild search index via `skill-crib index` (automatically resets pooled workers for that library on success).
 - `bb skill-crib doctor [<library-id>] [--aliases <file>] [--lexicon <tag-or-path>]... [--prune]` — inspect state health via `skill-crib doctor`.
 - `bb skill-crib check <library-id> [--sources <file>]` — check upstream source drift via `skill-crib check` (exit 0 = up-to-date, exit 3 = drift).
 - `bb skill-crib status [--ping] [--json]` — inspect settings and active pooled workers.
@@ -39,4 +40,4 @@ Library paths live on the BB server host where `skill-crib serve` workers execut
 
 - Never edit a skill library through `skill-crib` tools; the tool surface is strictly read-only.
 - `--expose-skill-root` is opt-in and only active when the thread's execution host matches the library's host.
-- Thread-level bindings override project bindings for that specific thread; use `bb skill-crib bind --thread <id> --disable` to opt a thread out of its project's binding.
+- Precedence: thread binding > project binding > global default (`--all` when enabled) > unbound (`tools: []`). Use `bb skill-crib bind --project <id> --disable` or `--thread <id> --disable` to opt a target out.

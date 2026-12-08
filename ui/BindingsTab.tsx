@@ -12,6 +12,8 @@ import {
   skillCribRpc,
   type BindingConfigDto,
   type BindingEntryDto,
+  type DefaultAccessMode,
+  type ExposeSkillRootMode,
   type FieldOverrideMode,
   type LibraryDto,
   type ResolvedEntryDto,
@@ -40,14 +42,15 @@ interface BindingFormState {
   lexiconsText: string;
   instructionsNoteMode: FieldOverrideMode;
   instructionsNoteText: string;
-  exposeSkillRoot: boolean;
+  exposeSkillRootMode: ExposeSkillRootMode;
 }
 
 interface ResolvePreviewResult {
   projectId: string | null;
   threadId: string | null;
   bound: boolean;
-  source: "project" | "thread" | null;
+  source: "project" | "thread" | "default" | null;
+  defaultAccessMode: DefaultAccessMode;
   targetId: string | null;
   disabled: boolean;
   missingLibraryIds: string[];
@@ -78,11 +81,11 @@ function makeDefaultForm(firstLibraryId: string): BindingFormState {
     lexiconsText: "",
     instructionsNoteMode: "inherit",
     instructionsNoteText: "",
-    exposeSkillRoot: false,
+    exposeSkillRootMode: "inherit",
   };
 }
 
-function formatEntryBadges(entry: BindingEntryDto): string {
+function formatEntryBadges(entry: BindingEntryDto, includeExposeRoot = true): string {
   const parts: string[] = [];
   if (entry.scopesMode === "override" && entry.scopes) {
     parts.push(`scopes=[${entry.scopes.join(", ")}]`);
@@ -106,6 +109,13 @@ function formatEntryBadges(entry: BindingEntryDto): string {
   } else if (entry.instructionsNoteMode === "clear") {
     parts.push("note=<cleared>");
   }
+  if (includeExposeRoot) {
+    if (entry.exposeSkillRootMode === "on") {
+      parts.push("expose_skill_root=on");
+    } else if (entry.exposeSkillRootMode === "off") {
+      parts.push("expose_skill_root=off");
+    }
+  }
   return parts.join(" · ");
 }
 
@@ -115,11 +125,19 @@ const MODE_OPTIONS = [
   { value: "clear", label: "Explicitly clear" },
 ] as const;
 
+const EXPOSE_ROOT_OPTIONS = [
+  { value: "inherit", label: "Inherit library default" },
+  { value: "on", label: "Force enable (same host only)" },
+  { value: "off", label: "Force disable" },
+] as const;
+
 export function BindingsTab({
+  defaultAccessMode,
   libraries,
   projectBindings,
   threadBindings,
 }: {
+  defaultAccessMode: DefaultAccessMode;
   libraries: readonly LibraryDto[];
   projectBindings: readonly { projectId: string; binding: BindingConfigDto }[];
   threadBindings: readonly { threadId: string; binding: BindingConfigDto }[];
@@ -128,6 +146,10 @@ export function BindingsTab({
   const rpc = useRpc<typeof skillCribRpc>();
   const navigate = useBbNavigate();
 
+  const defaultAccessMutation = experimental_useRpcMutation({
+    contract: skillCribRpc,
+    method: "default_access_set",
+  });
   const bindMutation = experimental_useRpcMutation({
     contract: skillCribRpc,
     method: "binding_bind",
@@ -214,7 +236,7 @@ export function BindingsTab({
       lexiconsText: entry.lexicons ? entry.lexicons.join(", ") : "",
       instructionsNoteMode: entry.instructionsNoteMode,
       instructionsNoteText: entry.instructionsNote ?? "",
-      exposeSkillRoot: entry.exposeSkillRoot,
+      exposeSkillRootMode: entry.exposeSkillRootMode,
     });
     setFormError(null);
     setModalOpen(true);
@@ -259,7 +281,7 @@ export function BindingsTab({
     }
 
     try {
-      await bindMutation.mutate({
+      const res = await bindMutation.mutate({
         targetKind: form.targetKind,
         targetId,
         append: form.append,
@@ -272,9 +294,12 @@ export function BindingsTab({
         lexicons: form.lexiconsMode === "override" ? parseTokenList(form.lexiconsText) : null,
         instructionsNoteMode: form.instructionsNoteMode,
         instructionsNote: form.instructionsNoteMode === "override" ? noteTrimmed : null,
-        exposeSkillRoot: form.exposeSkillRoot,
+        exposeSkillRootMode: form.exposeSkillRootMode,
       });
       toast.success(`Saved binding for ${form.targetKind}:${targetId}`);
+      for (const warning of res.warnings) {
+        toast.warning(warning);
+      }
       setModalOpen(false);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -323,6 +348,23 @@ export function BindingsTab({
     }
   }
 
+  async function handleDefaultAccessChange(mode: DefaultAccessMode) {
+    if (mode === defaultAccessMode) return;
+    try {
+      await defaultAccessMutation.mutate({ mode });
+      toast.success(
+        mode === "all"
+          ? "Enabled global default access to all registered libraries"
+          : "Switched to explicit project/thread bindings only",
+      );
+    } catch (error) {
+      experimental_showErrorToast({
+        error,
+        fallbackMessage: "Failed to update global default access mode",
+      });
+    }
+  }
+
   const libraryOptions = useMemo(
     () => libraries.map((lib) => ({ value: lib.id, label: `${lib.id} (${lib.path})` })),
     [libraries],
@@ -337,14 +379,35 @@ export function BindingsTab({
     [projects],
   );
 
+  const selectedLibrary = useMemo(
+    () => libraries.find((lib) => lib.id === form.library) ?? null,
+    [libraries, form.library],
+  );
+
+  const aliasesMismatchWarning = useMemo(() => {
+    if (!selectedLibrary) return null;
+    const libDefault = selectedLibrary.defaultAliases ?? null;
+    if (form.aliasesMode === "clear" && libDefault !== null) {
+      return `Clearing aliases differs from ${selectedLibrary.id}'s defaultAliases; skill-crib uses one shared index.json per library, so mismatched aliases trigger index-stale fallback.`;
+    }
+    if (form.aliasesMode === "override") {
+      const candidate = form.aliasesText.trim();
+      if (candidate.length > 0 && candidate !== (libDefault ?? "")) {
+        return `Custom aliases path differs from ${selectedLibrary.id}'s defaultAliases; skill-crib uses one shared index.json per library, so mismatched aliases trigger index-stale fallback.`;
+      }
+    }
+    return null;
+  }, [selectedLibrary, form.aliasesMode, form.aliasesText]);
+
   const noteLen = scalarLen(form.instructionsNoteText.trim());
 
   return (
     <div className="sc-stack">
       <div className="sc-bar">
         <span className="sc-subtle">
-          Unbound projects have zero token overhead (`tools: []`, `skills: []`, `instructions: null`).
-          Changes take effect on the next session start or resume.
+          {defaultAccessMode === "all"
+            ? "Global default is ON: unbound sessions see all registered libraries. Explicit bindings and Disable overrides take precedence."
+            : "Unbound projects have zero token overhead (`tools: []`, `skills: []`, `instructions: null`). Changes take effect on the next session start or resume."}
         </span>
         <div className="sc-bar-group">
           <button
@@ -363,6 +426,42 @@ export function BindingsTab({
           >
             Add thread override
           </button>
+        </div>
+      </div>
+
+      {/* Global default access */}
+      <div className="sc-card">
+        <div className="sc-card-head">
+          <div className="sc-stack" style={{ gap: 3 }}>
+            <div className="sc-row">
+              <h3 className="sc-card-title">Global default access</h3>
+              <Badge tone={defaultAccessMode === "all" ? "ok" : "neutral"}>
+                {defaultAccessMode === "all" ? "all registered libraries" : "explicit bindings only"}
+              </Badge>
+            </div>
+            <span className="sc-xs">
+              Applies when a session has no thread override and no project binding. Explicit project
+              or thread bindings (including Disable) always take precedence.
+            </span>
+          </div>
+          <div className="sc-bar-group">
+            <button
+              type="button"
+              className={`sc-btn sc-btn-sm ${defaultAccessMode === "explicit" ? "sc-btn-primary" : ""}`}
+              disabled={defaultAccessMutation.isPending}
+              onClick={() => void handleDefaultAccessChange("explicit")}
+            >
+              Explicit only
+            </button>
+            <button
+              type="button"
+              className={`sc-btn sc-btn-sm ${defaultAccessMode === "all" ? "sc-btn-primary" : ""}`}
+              disabled={defaultAccessMutation.isPending}
+              onClick={() => void handleDefaultAccessChange("all")}
+            >
+              All libraries
+            </button>
+          </div>
         </div>
       </div>
 
@@ -460,11 +559,13 @@ export function BindingsTab({
                         <div className="sc-stack" style={{ gap: 2 }}>
                           <div className="sc-row">
                             <strong className="sc-mono">{entry.library}</strong>
-                            {entry.exposeSkillRoot ? (
-                              <Badge tone="warn">expose_skill_root opt-in</Badge>
+                            {entry.exposeSkillRootMode === "on" ? (
+                              <Badge tone="warn">expose_skill_root on</Badge>
+                            ) : entry.exposeSkillRootMode === "off" ? (
+                              <Badge>expose_skill_root off</Badge>
                             ) : null}
                           </div>
-                          <span className="sc-xs">{formatEntryBadges(entry)}</span>
+                          <span className="sc-xs">{formatEntryBadges(entry, false)}</span>
                         </div>
                         <div className="sc-row">
                           <button
@@ -626,7 +727,9 @@ export function BindingsTab({
                 {preview.disabled
                   ? `disabled (${preview.source}:${preview.targetId})`
                   : preview.bound
-                    ? `bound via ${preview.source}:${preview.targetId}`
+                    ? preview.source === "default"
+                      ? "bound via global default (all libraries)"
+                      : `bound via ${preview.source}:${preview.targetId}`
                     : "unbound (0 tokens overhead)"}
               </Badge>
               <Badge>tools: {preview.tools.length > 0 ? preview.tools.join(", ") : "none"}</Badge>
@@ -795,6 +898,12 @@ export function BindingsTab({
                 ) : null}
               </div>
 
+              {aliasesMismatchWarning ? (
+                <div className="sc-notice" role="status">
+                  <strong>Warning:</strong> {aliasesMismatchWarning}
+                </div>
+              ) : null}
+
               <div className="sc-grid-2">
                 <div className="sc-field">
                   <span className="sc-label">Lexicons policy</span>
@@ -856,19 +965,22 @@ export function BindingsTab({
                 </label>
               ) : null}
 
-              <label className="sc-check">
-                <input
-                  type="checkbox"
-                  checked={form.exposeSkillRoot}
-                  onChange={(e) =>
-                    setForm((prev) => ({ ...prev, exposeSkillRoot: e.target.checked }))
-                  }
-                />
-                <span>
-                  Opt-in to <code>--expose-skill-root</code> (active only when thread host matches
-                  library host)
+              <div className="sc-field">
+                <span className="sc-label">
+                  <code>--expose-skill-root</code> policy (gated to same host)
                 </span>
-              </label>
+                <SelectField
+                  value={form.exposeSkillRootMode}
+                  onValueChange={(val) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      exposeSkillRootMode: val as ExposeSkillRootMode,
+                    }))
+                  }
+                  options={EXPOSE_ROOT_OPTIONS}
+                  ariaLabel="Expose skill root policy"
+                />
+              </div>
             </>
           ) : null}
         </div>

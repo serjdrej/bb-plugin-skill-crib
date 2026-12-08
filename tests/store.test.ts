@@ -6,6 +6,7 @@ import {
 } from "../src/instructions.js";
 import {
   ConfigStore,
+  getAliasesOverrideWarning,
   resolveEffectiveExposeSkillRoot,
 } from "../src/store.js";
 
@@ -138,6 +139,87 @@ describe("ConfigStore & instructions", () => {
     expect(store.listLibraries()).toEqual([]);
     expect(store.listProjectBindings()).toEqual([]);
     expect(warnings).toHaveLength(2);
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("supports global defaultAccessMode='all', defaultExposeSkillRoot inheritance, opt-out disable, and aliases mismatch warning", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "skill-crib" });
+    const store = new ConfigStore(bb.storage.kv, bb.log);
+    await store.hydrate();
+
+    expect(store.getDefaultAccessMode()).toBe("explicit");
+
+    // Global default with zero registered libraries still resolves to null (zero overhead)
+    await store.setDefaultAccessMode("all");
+    expect(store.resolveBinding({ projectId: "proj_empty", threadId: "thr_empty" })).toBeNull();
+    await store.setDefaultAccessMode("explicit");
+
+    await store.upsertLibrary({
+      id: "design",
+      path: "/srv/design",
+      defaultAliases: "/srv/design/aliases.json",
+    });
+    await store.upsertLibrary({
+      id: "legal",
+      path: "/srv/legal",
+      defaultExposeSkillRoot: true,
+      defaultLexicons: ["ru"],
+    });
+
+    // Enable global default mode and verify persistence across hydrate()
+    const toggled = await store.setDefaultAccessMode("all");
+    expect(toggled).toEqual({ previous: "explicit", mode: "all" });
+
+    const rehydrated = new ConfigStore(bb.storage.kv, bb.log);
+    await rehydrated.hydrate();
+    expect(rehydrated.getDefaultAccessMode()).toBe("all");
+
+    // Unbound project/thread resolves to all registered libraries with per-library defaults
+    const globalResolved = rehydrated.resolveBinding({ projectId: "proj_any", threadId: "thr_any" });
+    expect(globalResolved?.source).toBe("default");
+    expect(globalResolved?.targetId).toBeNull();
+    expect(globalResolved?.disabled).toBe(false);
+    expect(globalResolved?.entries.map((e) => e.library.id)).toEqual(["design", "legal"]);
+    expect(globalResolved?.entries[0]?.exposeSkillRootRequested).toBe(false);
+    expect(globalResolved?.entries[1]?.exposeSkillRootRequested).toBe(true);
+    expect(globalResolved?.entries[1]?.lexicons).toEqual(["ru"]);
+
+    // Explicit project binding with exposeSkillRoot: false overrides library defaultExposeSkillRoot
+    await rehydrated.bindLibrary(
+      { kind: "project", id: "proj_strict" },
+      { library: "legal", exposeSkillRoot: false },
+    );
+    const strictResolved = rehydrated.resolveBinding({ projectId: "proj_strict", threadId: "thr_x" });
+    expect(strictResolved?.source).toBe("project");
+    expect(strictResolved?.entries).toHaveLength(1);
+    expect(strictResolved?.entries[0]?.exposeSkillRootRequested).toBe(false);
+
+    // Explicit project disable overrides global default
+    await rehydrated.disableBinding({ kind: "project", id: "proj_off" });
+    const disabledProj = rehydrated.resolveBinding({ projectId: "proj_off", threadId: "thr_y" });
+    expect(disabledProj?.source).toBe("project");
+    expect(disabledProj?.disabled).toBe(true);
+    expect(buildDynamicInstructions(disabledProj)).toBeNull();
+
+    // Aliases mismatch warning triggers only when entry overrides or clears differently from library defaultAliases
+    const designLib = rehydrated.getLibrary("design")!;
+    expect(getAliasesOverrideWarning(designLib, { library: "design" })).toBeNull();
+    expect(
+      getAliasesOverrideWarning(designLib, {
+        library: "design",
+        aliases: "/srv/design/aliases.json",
+      }),
+    ).toBeNull();
+    expect(getAliasesOverrideWarning(designLib, { library: "design", aliases: null })).toMatch(
+      /index-stale/,
+    );
+    expect(
+      getAliasesOverrideWarning(designLib, {
+        library: "design",
+        aliases: "/srv/other/aliases.json",
+      }),
+    ).toMatch(/index-stale/);
 
     await harness.lifecycle.dispose();
   });

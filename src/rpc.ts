@@ -46,6 +46,7 @@ import {
 import {
   LibraryInUseError,
   LibraryNotFoundError,
+  getAliasesOverrideWarning,
   mergeLibraryEntry,
   resolveEffectiveExposeSkillRoot,
   type BindingTarget,
@@ -126,6 +127,7 @@ function toLibraryDto(store: ConfigStore, lib: LibraryConfig): LibraryDto {
     defaultAliases: lib.defaultAliases ?? null,
     defaultLexicons: lib.defaultLexicons ? [...lib.defaultLexicons] : [],
     defaultInstructionsNote: lib.defaultInstructionsNote ?? null,
+    defaultExposeSkillRoot: Boolean(lib.defaultExposeSkillRoot),
     sourcesPath: lib.sourcesPath ?? null,
     existsOnDisk: dirExists(lib.path),
     bindingCount: store.listBindingsForLibrary(lib.id).length,
@@ -149,6 +151,12 @@ function toBindingEntryDto(entry: LibraryBindingEntry): BindingEntryDto {
     lexicons: entry.lexicons ? [...entry.lexicons] : null,
     instructionsNoteMode: fieldMode(entry.instructionsNote),
     instructionsNote: entry.instructionsNote ?? null,
+    exposeSkillRootMode:
+      entry.exposeSkillRoot === undefined
+        ? "inherit"
+        : entry.exposeSkillRoot
+          ? "on"
+          : "off",
     exposeSkillRoot: Boolean(entry.exposeSkillRoot),
   };
 }
@@ -304,6 +312,7 @@ export function createSkillCribRpcHandlers(
 
       return {
         primaryHostId,
+        defaultAccessMode: deps.store.getDefaultAccessMode(),
         settings: {
           command: settings.command,
           packageSpec: settings.packageSpec,
@@ -318,6 +327,14 @@ export function createSkillCribRpcHandlers(
         threadBindings,
         workers,
       };
+    },
+
+    async default_access_set(input) {
+      const { previous, mode } = await deps.store.setDefaultAccessMode(input.mode);
+      if (previous !== mode) {
+        deps.onMutate({ tags: [RPC_TAG_STATE] });
+      }
+      return { previous, mode };
     },
 
     async library_discover() {
@@ -474,6 +491,12 @@ export function createSkillCribRpcHandlers(
         else merged.defaultInstructionsNote = trimmed;
       }
 
+      if (input.defaultExposeSkillRoot === true) {
+        merged.defaultExposeSkillRoot = true;
+      } else if (input.defaultExposeSkillRoot === false) {
+        delete merged.defaultExposeSkillRoot;
+      }
+
       if (input.sourcesPath === null) {
         delete merged.sourcesPath;
       } else if (input.sourcesPath !== undefined) {
@@ -562,6 +585,7 @@ export function createSkillCribRpcHandlers(
         return {
           binding: toBindingConfigDto(binding),
           invalidatedWorkers,
+          warnings: [],
         };
       }
 
@@ -611,8 +635,15 @@ export function createSkillCribRpcHandlers(
           raw.instructionsNote = instructionsNoteSchema.parse(val);
         }
 
-        if (input.exposeSkillRoot) {
+        if (input.exposeSkillRootMode === "on") {
           raw.exposeSkillRoot = true;
+        } else if (input.exposeSkillRootMode === "off") {
+          raw.exposeSkillRoot = false;
+        } else if (
+          input.exposeSkillRootMode === undefined &&
+          typeof input.exposeSkillRoot === "boolean"
+        ) {
+          raw.exposeSkillRoot = input.exposeSkillRoot;
         }
 
         entry = libraryBindingEntrySchema.parse(raw);
@@ -643,9 +674,14 @@ export function createSkillCribRpcHandlers(
         ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
       });
 
+      const boundLib = deps.store.getLibrary(entry.library);
+      const aliasWarning = boundLib ? getAliasesOverrideWarning(boundLib, entry) : null;
+      const warnings = aliasWarning ? [aliasWarning] : [];
+
       return {
         binding: toBindingConfigDto(result.binding),
         invalidatedWorkers,
+        warnings,
       };
     },
 
@@ -726,6 +762,7 @@ export function createSkillCribRpcHandlers(
         threadId,
         bound,
         source: resolved?.source ?? null,
+        defaultAccessMode: deps.store.getDefaultAccessMode(),
         targetId: resolved?.targetId ?? null,
         disabled: resolved?.disabled ?? false,
         missingLibraryIds: resolved ? [...resolved.missingLibraryIds] : [],
@@ -909,6 +946,13 @@ export function createSkillCribRpcHandlers(
         throw new experimental_PluginRpcRefusal({
           code: "invalid",
           message: `Failed to execute skill-crib index: ${stripAbsolutePaths(error instanceof Error ? error.message : String(error))}`,
+        });
+      }
+      if (res.exitCode === 0) {
+        const closed = await deps.pool.invalidateLibrary(lib.id);
+        deps.onMutate({
+          tags: closed > 0 ? [RPC_TAG_WORKERS] : [],
+          libraryId: lib.id,
         });
       }
       return toOneShotDto("index", res);

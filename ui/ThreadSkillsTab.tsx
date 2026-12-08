@@ -332,7 +332,7 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
         targetId: threadId,
         library: null,
       });
-      toast.success("Restored project binding for this thread");
+      toast.success("Removed thread override");
     } catch (error) {
       experimental_showErrorToast({
         error,
@@ -376,10 +376,16 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
         <div className="sc-row" style={{ justifyContent: "space-between" }}>
           <div className="sc-row">
             {resolved?.disabled ? (
-              <Badge tone="danger">Disabled on thread</Badge>
+              <Badge tone="danger">
+                {resolved.source === "project" ? "Disabled on project" : "Disabled on thread"}
+              </Badge>
             ) : resolved?.bound ? (
               <Badge tone="accent">
-                {resolved.source === "thread" ? "Thread override" : "Project binding"}
+                {resolved.source === "thread"
+                  ? "Thread override"
+                  : resolved.source === "default"
+                    ? "Global default"
+                    : "Project binding"}
               </Badge>
             ) : (
               <Badge>Unbound (all libraries)</Badge>
@@ -408,7 +414,7 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
               disabled={unbindMutation.isPending}
               onClick={() => void handleClearThreadOverride()}
             >
-              Restore project default
+              Remove thread override
             </button>
           ) : null}
 
@@ -522,8 +528,16 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
         {resolved?.disabled ? (
           <EmptyCard
             icon="Layers"
-            title="Skills disabled on this thread"
-            description="Native tools, instructions, and @skill mentions are suppressed on this thread. Click Restore project default above to re-enable."
+            title={
+              resolved.source === "project"
+                ? "Skills disabled on this project"
+                : "Skills disabled on this thread"
+            }
+            description={
+              resolved.source === "project"
+                ? "Native tools, instructions, and @skill mentions are suppressed on this project. Re-enable in Bindings or use Override scopes above for this thread."
+                : "Native tools, instructions, and @skill mentions are suppressed on this thread. Click Remove thread override above to re-enable."
+            }
           />
         ) : searchableLibraries.length === 0 ? (
           <EmptyCard

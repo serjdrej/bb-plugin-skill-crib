@@ -132,6 +132,7 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
 
             {tab === "bindings" ? (
               <BindingsTab
+                defaultAccessMode={data.defaultAccessMode}
                 libraries={data.libraries}
                 projectBindings={data.projectBindings}
                 threadBindings={data.threadBindings}
