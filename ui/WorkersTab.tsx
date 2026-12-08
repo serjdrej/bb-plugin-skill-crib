@@ -174,14 +174,14 @@ export function WorkersTab({
               onClick={onRefresh}
               title="Refresh"
             >
-              <HostIcon name="RefreshCw" className="w-3.5 h-3.5" />
+              <HostIcon name="RotateCcw" className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
 
         {workers.length === 0 ? (
           <EmptyCard
-            icon="Cpu"
+            icon="Plug02"
             title="No active workers"
             description="Workers start lazily on the first tool call, @skill search, or Explorer query and stay warm until idle TTL."
           />

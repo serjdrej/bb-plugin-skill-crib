@@ -44,8 +44,16 @@
 .sc-dialog button,
 .sc-dialog input,
 .sc-dialog textarea {
-  color: inherit;
   font: inherit;
+}
+
+.sc-page input,
+.sc-page textarea,
+.sc-panel input,
+.sc-panel textarea,
+.sc-dialog input,
+.sc-dialog textarea {
+  color: inherit;
 }
 
 .sc-page button:not(:disabled),

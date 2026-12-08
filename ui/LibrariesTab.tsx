@@ -205,19 +205,40 @@ export function LibrariesTab({
     }
 
     try {
-      const res = await upsertMutation.mutate({
-        id,
-        path,
-        description: trimmedDesc ? trimmedDesc : form.mode === "edit" ? null : undefined,
-        defaultScopes:
-          scopesList.length > 0 ? scopesList : form.mode === "edit" ? null : undefined,
-        defaultAliases: trimmedAliases ? trimmedAliases : form.mode === "edit" ? null : undefined,
-        defaultLexicons:
-          lexiconsList.length > 0 ? lexiconsList : form.mode === "edit" ? null : undefined,
-        defaultInstructionsNote: trimmedNote ? trimmedNote : form.mode === "edit" ? null : undefined,
-        sourcesPath: trimmedSources ? trimmedSources : form.mode === "edit" ? null : undefined,
-        hostId: trimmedHost ? trimmedHost : form.mode === "edit" ? null : undefined,
-      });
+      const payload: {
+        id: string;
+        path: string;
+        description?: string | null;
+        defaultScopes?: string[] | null;
+        defaultAliases?: string | null;
+        defaultLexicons?: string[] | null;
+        defaultInstructionsNote?: string | null;
+        sourcesPath?: string | null;
+        hostId?: string | null;
+      } = { id, path };
+
+      if (trimmedDesc) payload.description = trimmedDesc;
+      else if (form.mode === "edit") payload.description = null;
+
+      if (scopesList.length > 0) payload.defaultScopes = scopesList;
+      else if (form.mode === "edit") payload.defaultScopes = null;
+
+      if (trimmedAliases) payload.defaultAliases = trimmedAliases;
+      else if (form.mode === "edit") payload.defaultAliases = null;
+
+      if (lexiconsList.length > 0) payload.defaultLexicons = lexiconsList;
+      else if (form.mode === "edit") payload.defaultLexicons = null;
+
+      if (trimmedNote) payload.defaultInstructionsNote = trimmedNote;
+      else if (form.mode === "edit") payload.defaultInstructionsNote = null;
+
+      if (trimmedSources) payload.sourcesPath = trimmedSources;
+      else if (form.mode === "edit") payload.sourcesPath = null;
+
+      if (trimmedHost) payload.hostId = trimmedHost;
+      else if (form.mode === "edit") payload.hostId = null;
+
+      const res = await upsertMutation.mutate(payload);
       toast.success(
         res.action === "added"
           ? `Added library ${res.library.id}`
@@ -326,14 +347,14 @@ export function LibrariesTab({
             disabled={isFetching}
             title="Refresh"
           >
-            <HostIcon name="RefreshCw" className="w-3.5 h-3.5" />
+            <HostIcon name="RotateCcw" className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
       {libraries.length === 0 ? (
         <EmptyCard
-          icon="BookOpen"
+          icon="Layers"
           title="No skill libraries registered"
           description="Register a local skill-crib directory on the BB server host, or import existing libraries from ~/.skill-crib/config.json."
           actions={

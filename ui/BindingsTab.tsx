@@ -378,7 +378,7 @@ export function BindingsTab({
 
         {projectBindings.length === 0 ? (
           <EmptyCard
-            icon="Folder"
+            icon="FolderOpen"
             title="No project bindings configured"
             description={
               libraries.length === 0

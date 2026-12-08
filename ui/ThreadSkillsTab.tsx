@@ -232,8 +232,7 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
       const res = await rpc.call("skills_read", {
         libraryId: selectedLibraryId,
         skillId,
-        mode: section ? undefined : mode,
-        section,
+        ...(section ? { section } : { mode }),
         threadId,
         projectId,
       });
@@ -522,13 +521,13 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
       <div className="sc-panel-body">
         {resolved?.disabled ? (
           <EmptyCard
-            icon="BookOpen"
+            icon="Layers"
             title="Skills disabled on this thread"
             description="Native tools, instructions, and @skill mentions are suppressed on this thread. Click Restore project default above to re-enable."
           />
         ) : searchableLibraries.length === 0 ? (
           <EmptyCard
-            icon="BookOpen"
+            icon="Layers"
             title="No skill libraries registered"
             description="Add or discover a local skill-crib library in the Skill Crib panel first."
             actions={

@@ -31,7 +31,7 @@ export function Badge({
 }
 
 export function EmptyCard({
-  icon = "BookOpen",
+  icon = "Layers",
   title,
   description,
   actions,

@@ -389,7 +389,7 @@ export function createSkillMentionProvider(
               rec.description,
               showLibraryPrefix,
             ),
-            icon: "BookOpen",
+            icon: "Layers",
           });
           if (items.length >= 10) break;
         }
@@ -429,7 +429,7 @@ export function createSkillMentionProvider(
                 hit.description,
                 showLibraryPrefix,
               ),
-              icon: "BookOpen",
+              icon: "Layers",
             })),
           };
         }),

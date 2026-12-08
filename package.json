@@ -29,7 +29,7 @@
     "name": "Skill Crib",
     "description": "Connect local skill-crib libraries to BB with per-project scopes, @skill mentions, explorer UI, pooled workers, and CLI.",
     "branding": {
-      "icon": "BookOpen"
+      "icon": "Layers"
     },
     "server": "./server.ts",
     "app": "./app.tsx",

@@ -133,7 +133,7 @@ export function ExplorerTab({
         libraryId,
         query: trimmed,
         limit: 25,
-        scopes: effectiveScopes,
+        ...(effectiveScopes ? { scopes: effectiveScopes } : {}),
       });
       if (seq !== searchSeq.current) return;
       setHits(res.skills);
@@ -182,9 +182,8 @@ export function ExplorerTab({
       const res = await rpc.call("skills_read", {
         libraryId,
         skillId,
-        mode: section ? undefined : mode,
-        section,
-        scopes: effectiveScopes,
+        ...(section ? { section } : { mode }),
+        ...(effectiveScopes ? { scopes: effectiveScopes } : {}),
       });
       if (seq !== readSeq.current) return;
       setLoadedSkill({
@@ -218,7 +217,7 @@ export function ExplorerTab({
         libraryId,
         skillId: selectedSkillId,
         relativePath,
-        scopes: effectiveScopes,
+        ...(effectiveScopes ? { scopes: effectiveScopes } : {}),
       });
       if (seq !== resourceSeq.current) return;
       setLoadedResource({ relativePath: res.relativePath, content: res.content });
@@ -241,7 +240,7 @@ export function ExplorerTab({
   if (libraries.length === 0) {
     return (
       <EmptyCard
-        icon="BookOpen"
+        icon="Layers"
         title="No libraries to explore"
         description="Register a skill library in the Libraries tab to search and inspect its skills."
       />

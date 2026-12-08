@@ -11,7 +11,7 @@ export default definePluginApp((app) => {
     id: "skills",
     path: "skills",
     title: "Skill Crib",
-    icon: "BookOpen",
+    icon: "Layers",
     component: SkillCribPage,
   });
 
@@ -26,7 +26,7 @@ export default definePluginApp((app) => {
     ...THREAD_SKILLS_TAB,
     title: "Skills",
     tooltip: "Browse thread skills & insert @skill mentions",
-    icon: "BookOpen",
+    icon: "Layers",
     layout: "flush",
     component: ThreadSkillsTab,
   });

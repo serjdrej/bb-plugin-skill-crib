@@ -47,7 +47,7 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
           getKey={(item) => item.id}
           renderItem={() => (
             <InfoListRow
-              leading={<HostIcon name="BookOpen" className="w-3 h-3" />}
+              leading={<HostIcon name="Layers" className="w-3 h-3" />}
               name="Disabled for this thread"
               context="opt-out override"
               onSelect={openSkillsTab}
@@ -89,7 +89,7 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
               : "";
           return (
             <InfoListRow
-              leading={<HostIcon name="BookOpen" className="w-3 h-3" />}
+              leading={<HostIcon name="Layers" className="w-3 h-3" />}
               name={entry.libraryId}
               title={entry.path}
               context={`${scopeLabel}${rootSuffix}`}
