@@ -12,7 +12,7 @@ Use this skill when inspecting or managing skill-crib library bindings, indexes,
 When a project or thread is bound to one or more skill-crib libraries, BB exposes three native tools directly to the session:
 
 - `search_skills` — find skills by task or domain words.
-- `read_skill` — read a skill (`auto` returns an outline for bodies over 4096 bytes when smaller; pass `section="<heading>"` or `mode="full"`).
+- `read_skill` — read a skill (`auto` returns an outline for bodies over 4096 bytes when the outline is smaller than the body; pass `section="<heading>"` or `mode="full"`).
 - `read_skill_resource` — read a file listed in a skill's `resources` array.
 
 If multiple libraries are bound to the session, pass the required `library` parameter matching one of the bound library IDs listed in the session instructions.

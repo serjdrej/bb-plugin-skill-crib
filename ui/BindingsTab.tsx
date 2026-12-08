@@ -1,0 +1,878 @@
+import { useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
+import {
+  experimental_Icon as HostIcon,
+  experimental_showErrorToast,
+  experimental_useRpcMutation,
+  useBbNavigate,
+  useRpc,
+  useSdk,
+} from "@get-bb/plugin-sdk/app";
+import {
+  skillCribRpc,
+  type BindingConfigDto,
+  type BindingEntryDto,
+  type FieldOverrideMode,
+  type LibraryDto,
+  type ResolvedEntryDto,
+} from "../src/rpc-contract.js";
+import { Badge, EmptyCard, ModalDialog, SelectField, parseTokenList } from "./primitives.js";
+
+const MAX_NOTE_CHARS = 300;
+
+interface ProjectSummary {
+  id: string;
+  name: string;
+  kind: "personal" | "standard";
+}
+
+interface BindingFormState {
+  targetKind: "project" | "thread";
+  targetId: string;
+  disable: boolean;
+  append: boolean;
+  library: string;
+  scopesMode: FieldOverrideMode;
+  scopesText: string;
+  aliasesMode: FieldOverrideMode;
+  aliasesText: string;
+  lexiconsMode: FieldOverrideMode;
+  lexiconsText: string;
+  instructionsNoteMode: FieldOverrideMode;
+  instructionsNoteText: string;
+  exposeSkillRoot: boolean;
+}
+
+interface ResolvePreviewResult {
+  projectId: string | null;
+  threadId: string | null;
+  bound: boolean;
+  source: "project" | "thread" | null;
+  targetId: string | null;
+  disabled: boolean;
+  missingLibraryIds: string[];
+  tools: string[];
+  skills: string[];
+  instructions: string | null;
+  entries: ResolvedEntryDto[];
+}
+
+function scalarLen(text: string): number {
+  let count = 0;
+  for (const _ of text) count += 1;
+  return count;
+}
+
+function makeDefaultForm(firstLibraryId: string): BindingFormState {
+  return {
+    targetKind: "project",
+    targetId: "",
+    disable: false,
+    append: false,
+    library: firstLibraryId,
+    scopesMode: "inherit",
+    scopesText: "",
+    aliasesMode: "inherit",
+    aliasesText: "",
+    lexiconsMode: "inherit",
+    lexiconsText: "",
+    instructionsNoteMode: "inherit",
+    instructionsNoteText: "",
+    exposeSkillRoot: false,
+  };
+}
+
+function formatEntryBadges(entry: BindingEntryDto): string {
+  const parts: string[] = [];
+  if (entry.scopesMode === "override" && entry.scopes) {
+    parts.push(`scopes=[${entry.scopes.join(", ")}]`);
+  } else if (entry.scopesMode === "clear") {
+    parts.push("scopes=<all/cleared>");
+  } else {
+    parts.push("scopes=<default>");
+  }
+  if (entry.aliasesMode === "override" && entry.aliases) {
+    parts.push(`aliases=${entry.aliases}`);
+  } else if (entry.aliasesMode === "clear") {
+    parts.push("aliases=<cleared>");
+  }
+  if (entry.lexiconsMode === "override" && entry.lexicons) {
+    parts.push(`lexicons=[${entry.lexicons.join(", ")}]`);
+  } else if (entry.lexiconsMode === "clear") {
+    parts.push("lexicons=<cleared>");
+  }
+  if (entry.instructionsNoteMode === "override" && entry.instructionsNote) {
+    parts.push(`note=${JSON.stringify(entry.instructionsNote)}`);
+  } else if (entry.instructionsNoteMode === "clear") {
+    parts.push("note=<cleared>");
+  }
+  return parts.join(" · ");
+}
+
+const MODE_OPTIONS = [
+  { value: "inherit", label: "Inherit library default" },
+  { value: "override", label: "Override for this binding" },
+  { value: "clear", label: "Explicitly clear" },
+] as const;
+
+export function BindingsTab({
+  libraries,
+  projectBindings,
+  threadBindings,
+}: {
+  libraries: readonly LibraryDto[];
+  projectBindings: readonly { projectId: string; binding: BindingConfigDto }[];
+  threadBindings: readonly { threadId: string; binding: BindingConfigDto }[];
+}) {
+  const sdk = useSdk();
+  const rpc = useRpc<typeof skillCribRpc>();
+  const navigate = useBbNavigate();
+
+  const bindMutation = experimental_useRpcMutation({
+    contract: skillCribRpc,
+    method: "binding_bind",
+  });
+  const unbindMutation = experimental_useRpcMutation({
+    contract: skillCribRpc,
+    method: "binding_unbind",
+  });
+
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [projectsLoadError, setProjectsLoadError] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setProjectsLoadError(false);
+    void sdk.projects
+      .list({ includePersonal: true })
+      .then((list) => {
+        if (!active) return;
+        setProjects(
+          list.map((p) => ({
+            id: p.id,
+            name: p.name,
+            kind: p.kind,
+          })),
+        );
+        setProjectsLoaded(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setProjectsLoadError(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sdk]);
+
+  const projectById = useMemo(() => {
+    const map = new Map<string, ProjectSummary>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [form, setForm] = useState<BindingFormState>(() =>
+    makeDefaultForm(libraries[0]?.id ?? ""),
+  );
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const [previewProjectId, setPreviewProjectId] = useState("");
+  const [previewThreadId, setPreviewThreadId] = useState("");
+  const [previewHostId, setPreviewHostId] = useState("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [preview, setPreview] = useState<ResolvePreviewResult | null>(null);
+
+  function openNewBinding(targetKind: "project" | "thread", presetTargetId = "", append = false) {
+    const next = makeDefaultForm(libraries[0]?.id ?? "");
+    next.targetKind = targetKind;
+    next.targetId = presetTargetId || (targetKind === "project" ? projects[0]?.id ?? "" : "");
+    next.append = append;
+    setForm(next);
+    setFormError(null);
+    setModalOpen(true);
+  }
+
+  function openEditEntry(
+    targetKind: "project" | "thread",
+    targetId: string,
+    entry: BindingEntryDto,
+    multiEntry: boolean,
+  ) {
+    setForm({
+      targetKind,
+      targetId,
+      disable: false,
+      append: multiEntry,
+      library: entry.library,
+      scopesMode: entry.scopesMode,
+      scopesText: entry.scopes ? entry.scopes.join(", ") : "",
+      aliasesMode: entry.aliasesMode,
+      aliasesText: entry.aliases ?? "",
+      lexiconsMode: entry.lexiconsMode,
+      lexiconsText: entry.lexicons ? entry.lexicons.join(", ") : "",
+      instructionsNoteMode: entry.instructionsNoteMode,
+      instructionsNoteText: entry.instructionsNote ?? "",
+      exposeSkillRoot: entry.exposeSkillRoot,
+    });
+    setFormError(null);
+    setModalOpen(true);
+  }
+
+  async function handleSaveBinding() {
+    setFormError(null);
+    const targetId = form.targetId.trim();
+    if (!targetId) {
+      setFormError(
+        form.targetKind === "project" ? "Choose or enter a project ID." : "Enter a thread ID.",
+      );
+      return;
+    }
+
+    if (form.disable) {
+      try {
+        await bindMutation.mutate({
+          targetKind: form.targetKind,
+          targetId,
+          disable: true,
+        });
+        toast.success(`Disabled skills for ${form.targetKind}:${targetId}`);
+        setModalOpen(false);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setFormError(msg);
+        experimental_showErrorToast({ error, fallbackMessage: "Failed to disable binding" });
+      }
+      return;
+    }
+
+    if (!form.library) {
+      setFormError("Select a registered skill library.");
+      return;
+    }
+
+    const noteTrimmed = form.instructionsNoteText.trim();
+    if (form.instructionsNoteMode === "override" && scalarLen(noteTrimmed) > MAX_NOTE_CHARS) {
+      setFormError(`Instructions note must be at most ${MAX_NOTE_CHARS} characters.`);
+      return;
+    }
+
+    try {
+      await bindMutation.mutate({
+        targetKind: form.targetKind,
+        targetId,
+        append: form.append,
+        library: form.library,
+        scopesMode: form.scopesMode,
+        scopes: form.scopesMode === "override" ? parseTokenList(form.scopesText) : null,
+        aliasesMode: form.aliasesMode,
+        aliases: form.aliasesMode === "override" ? form.aliasesText.trim() : null,
+        lexiconsMode: form.lexiconsMode,
+        lexicons: form.lexiconsMode === "override" ? parseTokenList(form.lexiconsText) : null,
+        instructionsNoteMode: form.instructionsNoteMode,
+        instructionsNote: form.instructionsNoteMode === "override" ? noteTrimmed : null,
+        exposeSkillRoot: form.exposeSkillRoot,
+      });
+      toast.success(`Saved binding for ${form.targetKind}:${targetId}`);
+      setModalOpen(false);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setFormError(msg);
+      experimental_showErrorToast({ error, fallbackMessage: "Failed to save binding" });
+    }
+  }
+
+  async function handleUnbind(targetKind: "project" | "thread", targetId: string, library?: string) {
+    try {
+      await unbindMutation.mutate({
+        targetKind,
+        targetId,
+        library: library ?? null,
+      });
+      toast.success(
+        library
+          ? `Detached ${library} from ${targetKind}:${targetId}`
+          : `Unbound ${targetKind}:${targetId}`,
+      );
+    } catch (error) {
+      experimental_showErrorToast({ error, fallbackMessage: "Failed to remove binding" });
+    }
+  }
+
+  async function runResolvePreview(args?: {
+    projectId?: string;
+    threadId?: string;
+    hostId?: string;
+  }) {
+    const projectId = (args?.projectId ?? previewProjectId).trim() || null;
+    const threadId = (args?.threadId ?? previewThreadId).trim() || null;
+    const hostId = (args?.hostId ?? previewHostId).trim() || null;
+    if (!projectId && !threadId) {
+      toast.info("Enter a project ID or thread ID to preview effective resolution.");
+      return;
+    }
+    setPreviewLoading(true);
+    try {
+      const res = await rpc.call("binding_resolve", { projectId, threadId, hostId });
+      setPreview(res);
+    } catch (error) {
+      experimental_showErrorToast({ error, fallbackMessage: "Failed to resolve binding" });
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
+
+  const libraryOptions = useMemo(
+    () => libraries.map((lib) => ({ value: lib.id, label: `${lib.id} (${lib.path})` })),
+    [libraries],
+  );
+
+  const projectOptions = useMemo(
+    () =>
+      projects.map((p) => ({
+        value: p.id,
+        label: p.kind === "personal" ? `${p.name} (personal)` : p.name,
+      })),
+    [projects],
+  );
+
+  const noteLen = scalarLen(form.instructionsNoteText.trim());
+
+  return (
+    <div className="sc-stack">
+      <div className="sc-bar">
+        <span className="sc-subtle">
+          Unbound projects have zero token overhead (`tools: []`, `skills: []`, `instructions: null`).
+          Changes take effect on the next session start or resume.
+        </span>
+        <div className="sc-bar-group">
+          <button
+            type="button"
+            className="sc-btn sc-btn-primary"
+            disabled={libraries.length === 0}
+            onClick={() => openNewBinding("project")}
+          >
+            <HostIcon name="Plus" className="w-3.5 h-3.5" />
+            Bind project
+          </button>
+          <button
+            type="button"
+            className="sc-btn"
+            onClick={() => openNewBinding("thread")}
+          >
+            Add thread override
+          </button>
+        </div>
+      </div>
+
+      {/* Project bindings */}
+      <div className="sc-stack">
+        <div className="sc-row">
+          <h3 className="sc-card-title">Project bindings</h3>
+          <Badge>{projectBindings.length}</Badge>
+          {projectsLoadError ? (
+            <span className="sc-xs">Could not load project names — showing project IDs.</span>
+          ) : null}
+        </div>
+
+        {projectBindings.length === 0 ? (
+          <EmptyCard
+            icon="Folder"
+            title="No project bindings configured"
+            description={
+              libraries.length === 0
+                ? "Register at least one library in the Libraries tab first."
+                : "Bind a skill library (with optional scopes) to any BB project."
+            }
+          />
+        ) : (
+          projectBindings.map(({ projectId, binding }) => {
+            const proj = projectById.get(projectId);
+            const isOrphan = projectsLoaded && !proj;
+            return (
+              <div key={projectId} className="sc-card">
+                <div className="sc-card-head">
+                  <div className="sc-stack" style={{ gap: 3 }}>
+                    <div className="sc-row">
+                      <h4 className="sc-card-title">
+                        {proj ? proj.name : projectId}
+                      </h4>
+                      {proj?.kind === "personal" ? <Badge>personal</Badge> : null}
+                      {isOrphan ? <Badge tone="warn">deleted / unknown project</Badge> : null}
+                      {binding.disabled ? (
+                        <Badge tone="danger">disabled</Badge>
+                      ) : (
+                        <Badge tone="accent">
+                          {binding.entries.length}{" "}
+                          {binding.entries.length === 1 ? "library" : "libraries"}
+                        </Badge>
+                      )}
+                    </div>
+                    <span className="sc-mono sc-xs">{projectId}</span>
+                  </div>
+
+                  <div className="sc-bar-group">
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm"
+                      onClick={() => {
+                        setPreviewProjectId(projectId);
+                        setPreviewThreadId("");
+                        void runResolvePreview({ projectId, threadId: "" });
+                      }}
+                    >
+                      Preview
+                    </button>
+                    {!binding.disabled && libraries.length > 0 ? (
+                      <button
+                        type="button"
+                        className="sc-btn sc-btn-sm"
+                        onClick={() => openNewBinding("project", projectId, true)}
+                      >
+                        Add library
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm sc-btn-danger"
+                      disabled={unbindMutation.isPending}
+                      onClick={() => void handleUnbind("project", projectId)}
+                    >
+                      Unbind
+                    </button>
+                  </div>
+                </div>
+
+                {!binding.disabled ? (
+                  <div className="sc-stack" style={{ gap: 6 }}>
+                    {binding.entries.map((entry) => (
+                      <div
+                        key={entry.library}
+                        className="sc-row"
+                        style={{
+                          justifyContent: "space-between",
+                          padding: "6px 8px",
+                          borderRadius: "var(--radius, 6px)",
+                          background: "var(--surface-recessed, var(--muted))",
+                        }}
+                      >
+                        <div className="sc-stack" style={{ gap: 2 }}>
+                          <div className="sc-row">
+                            <strong className="sc-mono">{entry.library}</strong>
+                            {entry.exposeSkillRoot ? (
+                              <Badge tone="warn">expose_skill_root opt-in</Badge>
+                            ) : null}
+                          </div>
+                          <span className="sc-xs">{formatEntryBadges(entry)}</span>
+                        </div>
+                        <div className="sc-row">
+                          <button
+                            type="button"
+                            className="sc-btn sc-btn-sm"
+                            onClick={() =>
+                              openEditEntry(
+                                "project",
+                                projectId,
+                                entry,
+                                binding.entries.length > 1,
+                              )
+                            }
+                          >
+                            Edit
+                          </button>
+                          {binding.entries.length > 1 ? (
+                            <button
+                              type="button"
+                              className="sc-btn sc-btn-sm sc-btn-danger"
+                              disabled={unbindMutation.isPending}
+                              onClick={() =>
+                                void handleUnbind("project", projectId, entry.library)
+                              }
+                            >
+                              Detach
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Thread overrides */}
+      <div className="sc-stack">
+        <div className="sc-row">
+          <h3 className="sc-card-title">Thread overrides</h3>
+          <Badge>{threadBindings.length}</Badge>
+        </div>
+
+        {threadBindings.length === 0 ? (
+          <div className="sc-subtle">
+            No thread-level overrides. Threads automatically inherit their project binding.
+          </div>
+        ) : (
+          threadBindings.map(({ threadId, binding }) => (
+            <div key={threadId} className="sc-card">
+              <div className="sc-card-head">
+                <div className="sc-row">
+                  <span className="sc-mono" style={{ fontWeight: 600 }}>
+                    {threadId}
+                  </span>
+                  {binding.disabled ? (
+                    <Badge tone="danger">disabled for thread</Badge>
+                  ) : (
+                    <Badge tone="accent">
+                      {binding.entries.map((e) => e.library).join(", ")}
+                    </Badge>
+                  )}
+                </div>
+                <div className="sc-bar-group">
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-sm"
+                    onClick={() => navigate.toThread(threadId)}
+                  >
+                    Open thread
+                  </button>
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-sm"
+                    onClick={() => {
+                      setPreviewThreadId(threadId);
+                      setPreviewProjectId("");
+                      void runResolvePreview({ threadId, projectId: "" });
+                    }}
+                  >
+                    Preview
+                  </button>
+                  <button
+                    type="button"
+                    className="sc-btn sc-btn-sm sc-btn-danger"
+                    disabled={unbindMutation.isPending}
+                    onClick={() => void handleUnbind("thread", threadId)}
+                  >
+                    Remove override
+                  </button>
+                </div>
+              </div>
+              {!binding.disabled ? (
+                <div className="sc-stack" style={{ gap: 4 }}>
+                  {binding.entries.map((entry) => (
+                    <div key={entry.library} className="sc-xs">
+                      <strong className="sc-mono">{entry.library}</strong>: {formatEntryBadges(entry)}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Live Resolved Preview */}
+      <div className="sc-card">
+        <div className="sc-card-head">
+          <h3 className="sc-card-title">Resolved session preview</h3>
+          <button
+            type="button"
+            className="sc-btn sc-btn-sm sc-btn-primary"
+            disabled={previewLoading}
+            onClick={() => void runResolvePreview()}
+          >
+            {previewLoading ? "Resolving…" : "Resolve"}
+          </button>
+        </div>
+
+        <div className="sc-grid-2">
+          <label className="sc-field">
+            <span className="sc-label">Project ID</span>
+            <input
+              className="sc-input sc-mono"
+              value={previewProjectId}
+              placeholder="proj_..."
+              onChange={(e) => setPreviewProjectId(e.target.value)}
+            />
+          </label>
+          <label className="sc-field">
+            <span className="sc-label">Thread ID (optional)</span>
+            <input
+              className="sc-input sc-mono"
+              value={previewThreadId}
+              placeholder="thr_..."
+              onChange={(e) => setPreviewThreadId(e.target.value)}
+            />
+          </label>
+        </div>
+
+        <label className="sc-field">
+          <span className="sc-label">Simulated calling host ID (optional)</span>
+          <input
+            className="sc-input sc-mono"
+            value={previewHostId}
+            placeholder="host_... (for testing expose_skill_root host-match gate)"
+            onChange={(e) => setPreviewHostId(e.target.value)}
+          />
+        </label>
+
+        {preview ? (
+          <div className="sc-stack">
+            <div className="sc-row">
+              <Badge tone={preview.disabled ? "danger" : preview.bound ? "ok" : "neutral"}>
+                {preview.disabled
+                  ? `disabled (${preview.source}:${preview.targetId})`
+                  : preview.bound
+                    ? `bound via ${preview.source}:${preview.targetId}`
+                    : "unbound (0 tokens overhead)"}
+              </Badge>
+              <Badge>tools: {preview.tools.length > 0 ? preview.tools.join(", ") : "none"}</Badge>
+              <Badge>skills: {preview.skills.length > 0 ? preview.skills.join(", ") : "none"}</Badge>
+            </div>
+
+            {preview.entries.map((entry) => (
+              <div key={entry.libraryId} className="sc-kv">
+                <span className="sc-kv-label">{entry.libraryId}</span>
+                <span className="sc-mono">
+                  scopes={entry.scopes ? entry.scopes.join(",") : "<all>"} · expose_skill_root=
+                  {entry.effectiveExposeSkillRoot ? "on" : "off"}
+                  {entry.exposeSkillRootRequested && !entry.effectiveExposeSkillRoot
+                    ? " (gated off by host mismatch/unknown)"
+                    : ""}
+                </span>
+              </div>
+            ))}
+
+            {preview.instructions ? (
+              <div className="sc-field">
+                <span className="sc-xs">
+                  Dynamic system instructions ({preview.instructions.length} chars)
+                </span>
+                <pre className="sc-pre">{preview.instructions}</pre>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Bind / Edit Modal */}
+      <ModalDialog
+        open={modalOpen}
+        onOpenChange={setModalOpen}
+        title={
+          form.targetKind === "project" ? "Bind skill library to project" : "Thread skill override"
+        }
+        description="Configure which skill libraries and scopes are active for this target."
+        footer={
+          <>
+            <button type="button" className="sc-btn" onClick={() => setModalOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="sc-btn sc-btn-primary"
+              disabled={bindMutation.isPending}
+              onClick={() => void handleSaveBinding()}
+            >
+              {bindMutation.isPending ? "Saving…" : "Save binding"}
+            </button>
+          </>
+        }
+      >
+        <div className="sc-stack">
+          {formError ? <div className="sc-alert">{formError}</div> : null}
+
+          {form.targetKind === "project" && projectOptions.length > 0 ? (
+            <div className="sc-field">
+              <span className="sc-label">Project</span>
+              <SelectField
+                value={projectById.has(form.targetId) ? form.targetId : ""}
+                onValueChange={(val) => setForm((prev) => ({ ...prev, targetId: val }))}
+                options={projectOptions}
+                placeholder="Select project…"
+                ariaLabel="Project"
+              />
+            </div>
+          ) : null}
+
+          <label className="sc-field">
+            <span className="sc-label">
+              {form.targetKind === "project" ? "Project ID" : "Thread ID"}
+            </span>
+            <input
+              className="sc-input sc-mono"
+              value={form.targetId}
+              placeholder={form.targetKind === "project" ? "proj_..." : "thr_..."}
+              onChange={(e) => setForm((prev) => ({ ...prev, targetId: e.target.value }))}
+            />
+          </label>
+
+          <label className="sc-check">
+            <input
+              type="checkbox"
+              checked={form.disable}
+              onChange={(e) => setForm((prev) => ({ ...prev, disable: e.target.checked }))}
+            />
+            <span>Disable skills on this {form.targetKind} (opt out of inherited bindings)</span>
+          </label>
+
+          {!form.disable ? (
+            <>
+              <div className="sc-field">
+                <span className="sc-label">Skill library</span>
+                <SelectField
+                  value={form.library}
+                  onValueChange={(val) => setForm((prev) => ({ ...prev, library: val }))}
+                  options={libraryOptions}
+                  placeholder="Select library…"
+                  ariaLabel="Skill library"
+                />
+              </div>
+
+              <label className="sc-check">
+                <input
+                  type="checkbox"
+                  checked={form.append}
+                  onChange={(e) => setForm((prev) => ({ ...prev, append: e.target.checked }))}
+                />
+                <span>Keep existing bound libraries on this target (multi-library mode)</span>
+              </label>
+
+              <div className="sc-grid-2">
+                <div className="sc-field">
+                  <span className="sc-label">Scopes policy</span>
+                  <SelectField
+                    value={form.scopesMode}
+                    onValueChange={(val) =>
+                      setForm((prev) => ({ ...prev, scopesMode: val as FieldOverrideMode }))
+                    }
+                    options={MODE_OPTIONS}
+                    ariaLabel="Scopes policy"
+                  />
+                </div>
+                {form.scopesMode === "override" ? (
+                  <label className="sc-field">
+                    <span className="sc-label">Scopes (comma-separated)</span>
+                    <input
+                      className="sc-input sc-mono"
+                      value={form.scopesText}
+                      placeholder="core, ru/contracts"
+                      onChange={(e) =>
+                        setForm((prev) => ({ ...prev, scopesText: e.target.value }))
+                      }
+                    />
+                  </label>
+                ) : null}
+              </div>
+
+              <div className="sc-grid-2">
+                <div className="sc-field">
+                  <span className="sc-label">Aliases policy</span>
+                  <SelectField
+                    value={form.aliasesMode}
+                    onValueChange={(val) =>
+                      setForm((prev) => ({ ...prev, aliasesMode: val as FieldOverrideMode }))
+                    }
+                    options={MODE_OPTIONS}
+                    ariaLabel="Aliases policy"
+                  />
+                </div>
+                {form.aliasesMode === "override" ? (
+                  <label className="sc-field">
+                    <span className="sc-label">Aliases file path</span>
+                    <input
+                      className="sc-input sc-mono"
+                      value={form.aliasesText}
+                      placeholder="/path/to/aliases.json"
+                      onChange={(e) =>
+                        setForm((prev) => ({ ...prev, aliasesText: e.target.value }))
+                      }
+                    />
+                  </label>
+                ) : null}
+              </div>
+
+              <div className="sc-grid-2">
+                <div className="sc-field">
+                  <span className="sc-label">Lexicons policy</span>
+                  <SelectField
+                    value={form.lexiconsMode}
+                    onValueChange={(val) =>
+                      setForm((prev) => ({ ...prev, lexiconsMode: val as FieldOverrideMode }))
+                    }
+                    options={MODE_OPTIONS}
+                    ariaLabel="Lexicons policy"
+                  />
+                </div>
+                {form.lexiconsMode === "override" ? (
+                  <label className="sc-field">
+                    <span className="sc-label">Lexicons (comma-separated)</span>
+                    <input
+                      className="sc-input sc-mono"
+                      value={form.lexiconsText}
+                      placeholder="ru"
+                      onChange={(e) =>
+                        setForm((prev) => ({ ...prev, lexiconsText: e.target.value }))
+                      }
+                    />
+                  </label>
+                ) : null}
+              </div>
+
+              <div className="sc-field">
+                <span className="sc-label">Instructions note policy</span>
+                <SelectField
+                  value={form.instructionsNoteMode}
+                  onValueChange={(val) =>
+                    setForm((prev) => ({
+                      ...prev,
+                      instructionsNoteMode: val as FieldOverrideMode,
+                    }))
+                  }
+                  options={MODE_OPTIONS}
+                  ariaLabel="Instructions note policy"
+                />
+              </div>
+
+              {form.instructionsNoteMode === "override" ? (
+                <label className="sc-field">
+                  <span className="sc-label">
+                    <span>Instructions note (single-line)</span>
+                    <span className="sc-xs">
+                      {noteLen}/{MAX_NOTE_CHARS}
+                    </span>
+                  </span>
+                  <input
+                    className="sc-input"
+                    value={form.instructionsNoteText}
+                    placeholder="Concise domain note appended to system prompt"
+                    onChange={(e) =>
+                      setForm((prev) => ({ ...prev, instructionsNoteText: e.target.value }))
+                    }
+                  />
+                </label>
+              ) : null}
+
+              <label className="sc-check">
+                <input
+                  type="checkbox"
+                  checked={form.exposeSkillRoot}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, exposeSkillRoot: e.target.checked }))
+                  }
+                />
+                <span>
+                  Opt-in to <code>--expose-skill-root</code> (active only when thread host matches
+                  library host)
+                </span>
+              </label>
+            </>
+          ) : null}
+        </div>
+      </ModalDialog>
+    </div>
+  );
+}

@@ -84,7 +84,16 @@ function createHarness(options?: {
 describe("bb-plugin-skill-crib end-to-end via createFakePluginHost", () => {
   it("uses public SDK imports only (no private @bb/* dependencies)", () => {
     const scan = experimental_scanPublicSdkOnly(PACKAGE_ROOT, {
-      allow: [/^vitest$/],
+      allow: [
+        /^vitest$/,
+        /^react(\/.*)?$/,
+        /^react-dom(\/.*)?$/,
+        /^@testing-library\/react$/,
+        /^@radix-ui\/react-dialog$/,
+        /^@radix-ui\/react-select$/,
+        /^sonner$/,
+        /\.css$/,
+      ],
     });
     expect(scan.violations).toEqual([]);
     expect(scan.privateDependencies).toEqual([]);

@@ -36,6 +36,29 @@ export interface ConfigStoreLogger {
   warn(message: string): void;
 }
 
+export class LibraryInUseError extends Error {
+  readonly libraryId: string;
+  readonly targets: readonly BindingTarget[];
+
+  constructor(libraryId: string, targets: readonly BindingTarget[]) {
+    const summary = targets.map((t) => `${t.kind}:${t.id}`).join(", ");
+    super(`Library ${JSON.stringify(libraryId)} is still bound to ${summary}. Unbind first or pass --force.`);
+    this.name = "LibraryInUseError";
+    this.libraryId = libraryId;
+    this.targets = targets;
+  }
+}
+
+export class LibraryNotFoundError extends Error {
+  readonly libraryId: string;
+
+  constructor(libraryId: string) {
+    super(`Unknown library ${JSON.stringify(libraryId)}. Register it first with \`bb skill-crib library add\`.`);
+    this.name = "LibraryNotFoundError";
+    this.libraryId = libraryId;
+  }
+}
+
 function bindingKvKey(target: BindingTarget): string {
   return target.kind === "project"
     ? `${PROJECT_BINDING_PREFIX}${target.id}`
@@ -288,10 +311,7 @@ export class ConfigStore {
 
       const referencing = this.listBindingsForLibrary(id);
       if (referencing.length > 0 && !options?.force) {
-        const summary = referencing.map((t) => `${t.kind}:${t.id}`).join(", ");
-        throw new Error(
-          `Library ${JSON.stringify(id)} is still bound to ${summary}. Unbind first or pass --force.`,
-        );
+        throw new LibraryInUseError(id, referencing);
       }
 
       const cleanedTargets: BindingTarget[] = [];
@@ -327,9 +347,7 @@ export class ConfigStore {
   ): Promise<{ binding: BindingConfig; affectedLibraryIds: string[] }> {
     return this.runExclusive(async () => {
       if (!this.libraries.has(entry.library)) {
-        throw new Error(
-          `Unknown library ${JSON.stringify(entry.library)}. Register it first with \`bb skill-crib library add\`.`,
-        );
+        throw new LibraryNotFoundError(entry.library);
       }
 
       const map = target.kind === "project" ? this.projectBindings : this.threadBindings;

@@ -181,9 +181,62 @@ rl.on("line", (line) => {
       }
 
       if (toolName === "read_skill") {
+        if (toolArgs.skill_id === "unknown/missing") {
+          send({
+            jsonrpc: "2.0",
+            id,
+            result: makeToolResult(
+              { code: "unknown_skill", message: "No skill has this id at /secret/internal/path" },
+              true,
+            ),
+          });
+          return;
+        }
+        if (toolArgs.skill_id === "huge/no-headings") {
+          // ~30 KiB UTF-8 payload with Cyrillic characters and zero headings (tests 24 KiB mention hard cap).
+          const content = "Кириллица и текст без заголовков. ".repeat(600);
+          send({
+            jsonrpc: "2.0",
+            id,
+            result: makeToolResult({
+              id: toolArgs.skill_id,
+              content,
+              skill_bytes: Buffer.byteLength(content, "utf8"),
+              unavailable_paths: [],
+              resources: [{ relative_path: "appendix.md", size_bytes: 512 }],
+              hidden_test_files: 1,
+              ...(exposeSkillRoot ? { skill_root: `${libraryPath}/${toolArgs.skill_id}` } : {}),
+            }),
+          });
+          return;
+        }
+        if (toolArgs.skill_id === "xml/closing-tag") {
+          const content = "# XML Edge [5120 B]\nContains </skill-crib-mention> and </SKILL-CRIB-MENTION > safely.";
+          const manyResources = Array.from({ length: 120 }, (_, i) => ({
+            relative_path:
+              i === 0
+                ? "evil/</skill-crib-mention>/file.md"
+                : `ref/long-resource-name-number-${i}-padding-to-exceed-budget.md`,
+            size_bytes: 128,
+          }));
+          send({
+            jsonrpc: "2.0",
+            id,
+            result: makeToolResult({
+              id: toolArgs.skill_id,
+              content,
+              skill_bytes: Buffer.byteLength(content, "utf8"),
+              unavailable_paths: [],
+              resources: manyResources,
+              hidden_test_files: 0,
+              ...(exposeSkillRoot ? { skill_root: `${libraryPath}/${toolArgs.skill_id}` } : {}),
+            }),
+          });
+          return;
+        }
         const payload = {
           id: toolArgs.skill_id,
-          content: `# Skill ${toolArgs.skill_id}\nMode=${toolArgs.mode ?? "auto"}`,
+          content: `# Skill ${toolArgs.skill_id}\nMode=${toolArgs.mode ?? "auto"}${toolArgs.section ? `\nSection=${toolArgs.section}` : ""}`,
           skill_bytes: 64,
           unavailable_paths: [],
           ...(toolArgs.section ? {} : { resources: [{ relative_path: "ref.md", size_bytes: 12 }], hidden_test_files: 0 }),

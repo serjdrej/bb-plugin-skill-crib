@@ -3,6 +3,17 @@
   "version": "0.1.0",
   "license": "MIT",
   "type": "module",
+  "files": [
+    "dist",
+    "skills",
+    "server.ts",
+    "app.tsx",
+    "app.css",
+    "src",
+    "ui",
+    "PLUGIN_OVERVIEW.md",
+    "README.md"
+  ],
   "keywords": [
     "bb-plugin",
     "skill-crib",
@@ -11,16 +22,17 @@
     "context"
   ],
   "engines": {
-    "bb": ">=0.50",
+    "bb": ">=0.51.0",
     "bbPluginSdk": ">=0.6.216"
   },
   "bb": {
     "name": "Skill Crib",
-    "description": "Connect local skill-crib libraries to BB agent threads with per-project scopes, pooled stdio workers, and CLI management.",
+    "description": "Connect local skill-crib libraries to BB with per-project scopes, @skill mentions, explorer UI, pooled workers, and CLI.",
     "branding": {
       "icon": "BookOpen"
     },
     "server": "./server.ts",
+    "app": "./app.tsx",
     "skills": [
       "skills"
     ]
@@ -34,16 +46,24 @@
     "build": "bb plugin build"
   },
   "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.216",
+    "@radix-ui/react-dialog": "^1.3.1",
+    "@radix-ui/react-select": "^2.4.1",
+    "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
     "better-sqlite3": "^12.0.0",
     "cron-parser": "^5.5.0",
     "hono": "^4.11.9",
+    "jsdom": "^29.1.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "sonner": "^1.7.4",
     "typescript": "^5.7.0",
     "vitest": "^4.1.12"
   }

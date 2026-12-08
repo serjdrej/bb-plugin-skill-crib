@@ -1,0 +1,380 @@
+import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+
+export const RPC_TAG_STATE = "skill-crib:state";
+export const RPC_TAG_WORKERS = "skill-crib:workers";
+
+export const fieldOverrideModeSchema = z.enum(["inherit", "override", "clear"]);
+export type FieldOverrideMode = z.infer<typeof fieldOverrideModeSchema>;
+
+export const libraryDtoSchema = z.object({
+  id: z.string(),
+  path: z.string(),
+  hostId: z.string().nullable(),
+  description: z.string().nullable(),
+  defaultScopes: z.array(z.string()).nullable(),
+  defaultAliases: z.string().nullable(),
+  defaultLexicons: z.array(z.string()),
+  defaultInstructionsNote: z.string().nullable(),
+  sourcesPath: z.string().nullable(),
+  existsOnDisk: z.boolean(),
+  bindingCount: z.number().int(),
+});
+export type LibraryDto = z.infer<typeof libraryDtoSchema>;
+
+export const bindingEntryDtoSchema = z.object({
+  library: z.string(),
+  scopesMode: fieldOverrideModeSchema,
+  scopes: z.array(z.string()).nullable(),
+  aliasesMode: fieldOverrideModeSchema,
+  aliases: z.string().nullable(),
+  lexiconsMode: fieldOverrideModeSchema,
+  lexicons: z.array(z.string()).nullable(),
+  instructionsNoteMode: fieldOverrideModeSchema,
+  instructionsNote: z.string().nullable(),
+  exposeSkillRoot: z.boolean(),
+});
+export type BindingEntryDto = z.infer<typeof bindingEntryDtoSchema>;
+
+export const bindingConfigDtoSchema = z.object({
+  entries: z.array(bindingEntryDtoSchema),
+  disabled: z.boolean(),
+});
+export type BindingConfigDto = z.infer<typeof bindingConfigDtoSchema>;
+
+export const workerStatsDtoSchema = z.object({
+  profileKey: z.string(),
+  libraryId: z.string(),
+  pid: z.number().int().nullable(),
+  state: z.enum(["starting", "ready", "closing", "closed"]),
+  startedAt: z.number(),
+  lastUsedAt: z.number(),
+  requestCount: z.number().int(),
+  inFlight: z.boolean(),
+  queued: z.number().int(),
+  serverName: z.string().nullable(),
+  serverVersion: z.string().nullable(),
+  recentStderr: z.array(z.string()),
+});
+export type WorkerStatsDto = z.infer<typeof workerStatsDtoSchema>;
+
+export const resolvedEntryDtoSchema = z.object({
+  libraryId: z.string(),
+  path: z.string(),
+  scopes: z.array(z.string()).nullable(),
+  aliases: z.string().nullable(),
+  lexicons: z.array(z.string()),
+  instructionsNote: z.string().nullable(),
+  exposeSkillRootRequested: z.boolean(),
+  effectiveExposeSkillRoot: z.boolean(),
+  libraryHostId: z.string().nullable(),
+  threadHostId: z.string().nullable(),
+});
+export type ResolvedEntryDto = z.infer<typeof resolvedEntryDtoSchema>;
+
+export const oneShotDtoSchema = z.object({
+  command: z.enum(["index", "doctor", "check"]),
+  exitCode: z.number().int(),
+  status: z.string(),
+  timedOut: z.boolean(),
+  stdout: z.string(),
+  stderr: z.string(),
+  stdoutTruncated: z.boolean(),
+  stderrTruncated: z.boolean(),
+});
+export type OneShotDto = z.infer<typeof oneShotDtoSchema>;
+
+export const discoveredLibraryDtoSchema = z.object({
+  registryKey: z.string(),
+  path: z.string(),
+  canonicalIdentity: z.string(),
+  existsOnDisk: z.boolean(),
+  suggestedId: z.string(),
+  registeredAs: z.string().nullable(),
+});
+export type DiscoveredLibraryDto = z.infer<typeof discoveredLibraryDtoSchema>;
+
+export const skillSearchHitDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
+  skillBytes: z.number().int(),
+});
+export type SkillSearchHitDto = z.infer<typeof skillSearchHitDtoSchema>;
+
+export const skillResourceEntryDtoSchema = z.object({
+  relativePath: z.string(),
+  sizeBytes: z.number().int(),
+});
+export type SkillResourceEntryDto = z.infer<typeof skillResourceEntryDtoSchema>;
+
+export const skillCribRpc = defineRpcContract({
+  overview: {
+    experimental_description: "Read registered libraries, bindings, runtime settings, and pooled workers.",
+    input: z.object({}),
+    output: z.object({
+      primaryHostId: z.string().nullable(),
+      settings: z.object({
+        command: z.string(),
+        packageSpec: z.string(),
+        requestTimeoutMs: z.number().int(),
+        startupTimeoutMs: z.number().int(),
+        workerIdleTtlMs: z.number().int(),
+        maxWorkers: z.number().int(),
+        stateHome: z.string(),
+      }),
+      libraries: z.array(libraryDtoSchema),
+      projectBindings: z.array(
+        z.object({
+          projectId: z.string(),
+          binding: bindingConfigDtoSchema,
+        }),
+      ),
+      threadBindings: z.array(
+        z.object({
+          threadId: z.string(),
+          binding: bindingConfigDtoSchema,
+        }),
+      ),
+      workers: z.array(workerStatsDtoSchema),
+    }),
+    tags: () => [RPC_TAG_STATE, RPC_TAG_WORKERS],
+  },
+
+  library_discover: {
+    experimental_description: "Inspect skill-crib config.json read-only to discover local libraries.",
+    input: z.object({}),
+    output: z.object({
+      stateRoot: z.string(),
+      configPath: z.string(),
+      exists: z.boolean(),
+      error: z.string().nullable(),
+      discovered: z.array(discoveredLibraryDtoSchema),
+    }),
+    tags: () => [RPC_TAG_STATE],
+  },
+
+  library_import_discovered: {
+    experimental_description: "Register discovered libraries from skill-crib config.json.",
+    input: z.object({
+      paths: z.array(z.string().min(1)).nullable().optional(),
+    }),
+    output: z.object({
+      imported: z.array(libraryDtoSchema),
+      skippedCount: z.number().int(),
+    }),
+  },
+
+  library_upsert: {
+    experimental_description: "Register or update a skill library (preserves omitted fields on update).",
+    input: z.object({
+      id: z.string().min(1),
+      path: z.string().min(1).optional(),
+      description: z.string().nullable().optional(),
+      hostId: z.string().nullable().optional(),
+      defaultScopes: z.array(z.string()).nullable().optional(),
+      defaultAliases: z.string().nullable().optional(),
+      defaultLexicons: z.array(z.string()).nullable().optional(),
+      defaultInstructionsNote: z.string().nullable().optional(),
+      sourcesPath: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      action: z.enum(["added", "updated"]),
+      library: libraryDtoSchema,
+      invalidatedWorkers: z.number().int(),
+    }),
+  },
+
+  library_remove: {
+    experimental_description: "Remove a registered skill library (refuses with conflict if bound unless force is true).",
+    input: z.object({
+      id: z.string().min(1),
+      force: z.boolean().optional(),
+    }),
+    output: z.object({
+      removed: z.boolean(),
+      id: z.string(),
+      cleanedCount: z.number().int(),
+      closedWorkers: z.number().int(),
+    }),
+  },
+
+  binding_bind: {
+    experimental_description: "Bind a library (or disable skills) for a project or thread.",
+    input: z.object({
+      targetKind: z.enum(["project", "thread"]),
+      targetId: z.string().min(1),
+      disable: z.boolean().optional(),
+      append: z.boolean().optional(),
+      library: z.string().min(1).optional(),
+      scopesMode: fieldOverrideModeSchema.optional(),
+      scopes: z.array(z.string()).nullable().optional(),
+      aliasesMode: fieldOverrideModeSchema.optional(),
+      aliases: z.string().nullable().optional(),
+      lexiconsMode: fieldOverrideModeSchema.optional(),
+      lexicons: z.array(z.string()).nullable().optional(),
+      instructionsNoteMode: fieldOverrideModeSchema.optional(),
+      instructionsNote: z.string().nullable().optional(),
+      exposeSkillRoot: z.boolean().optional(),
+    }),
+    output: z.object({
+      binding: bindingConfigDtoSchema,
+      invalidatedWorkers: z.number().int(),
+    }),
+  },
+
+  binding_unbind: {
+    experimental_description: "Remove a project or thread binding, or detach one library from a multi-library binding.",
+    input: z.object({
+      targetKind: z.enum(["project", "thread"]),
+      targetId: z.string().min(1),
+      library: z.string().min(1).nullable().optional(),
+    }),
+    output: z.object({
+      removed: z.boolean(),
+      remaining: bindingConfigDtoSchema.nullable(),
+      invalidatedWorkers: z.number().int(),
+    }),
+  },
+
+  binding_resolve: {
+    experimental_description: "Preview effective binding, scopes, tools, expose_skill_root gate, and instructions.",
+    input: z.object({
+      projectId: z.string().nullable().optional(),
+      threadId: z.string().nullable().optional(),
+      hostId: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      projectId: z.string().nullable(),
+      threadId: z.string().nullable(),
+      bound: z.boolean(),
+      source: z.enum(["project", "thread"]).nullable(),
+      targetId: z.string().nullable(),
+      disabled: z.boolean(),
+      missingLibraryIds: z.array(z.string()),
+      tools: z.array(z.string()),
+      skills: z.array(z.string()),
+      instructions: z.string().nullable(),
+      entries: z.array(resolvedEntryDtoSchema),
+      threadBinding: bindingConfigDtoSchema.nullable(),
+      projectBinding: bindingConfigDtoSchema.nullable(),
+    }),
+    tags: () => [RPC_TAG_STATE],
+  },
+
+  skills_search: {
+    experimental_description: "Search skills in a registered library via the pooled skill-crib worker.",
+    input: z.object({
+      libraryId: z.string().min(1),
+      query: z.string(),
+      limit: z.number().int().min(1).max(100).optional(),
+      scopes: z.array(z.string()).nullable().optional(),
+      threadId: z.string().nullable().optional(),
+      projectId: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      libraryId: z.string(),
+      skills: z.array(skillSearchHitDtoSchema),
+      unavailableSkillIds: z.array(z.string()),
+      error: z.string().nullable(),
+    }),
+  },
+
+  skills_read: {
+    experimental_description: "Read a skill's body, outline, or section via the pooled skill-crib worker.",
+    input: z.object({
+      libraryId: z.string().min(1),
+      skillId: z.string().min(1),
+      mode: z.enum(["auto", "outline", "full"]).optional(),
+      section: z.string().min(1).nullable().optional(),
+      scopes: z.array(z.string()).nullable().optional(),
+      threadId: z.string().nullable().optional(),
+      projectId: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      libraryId: z.string(),
+      id: z.string(),
+      content: z.string(),
+      skillBytes: z.number().int(),
+      unavailablePaths: z.array(z.string()),
+      resources: z.array(skillResourceEntryDtoSchema).nullable(),
+      hiddenTestFiles: z.number().int().nullable(),
+    }),
+  },
+
+  skills_read_resource: {
+    experimental_description: "Read a companion file inside a skill directory via the pooled skill-crib worker.",
+    input: z.object({
+      libraryId: z.string().min(1),
+      skillId: z.string().min(1),
+      relativePath: z.string().min(1),
+      mode: z.enum(["full", "outline"]).optional(),
+      section: z.string().min(1).nullable().optional(),
+      scopes: z.array(z.string()).nullable().optional(),
+      threadId: z.string().nullable().optional(),
+      projectId: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      libraryId: z.string(),
+      skillId: z.string(),
+      relativePath: z.string(),
+      content: z.string(),
+    }),
+  },
+
+  ops_index: {
+    experimental_description: "Run one-shot `skill-crib index` for a library (capped at 60s).",
+    input: z.object({
+      libraryId: z.string().min(1),
+      allowUnavailable: z.boolean().optional(),
+    }),
+    output: oneShotDtoSchema,
+  },
+
+  ops_doctor: {
+    experimental_description: "Run one-shot `skill-crib doctor` (capped at 60s).",
+    input: z.object({
+      libraryId: z.string().min(1).nullable().optional(),
+      prune: z.boolean().optional(),
+    }),
+    output: oneShotDtoSchema,
+  },
+
+  ops_check: {
+    experimental_description: "Run one-shot `skill-crib check` against sources.json (capped at 60s).",
+    input: z.object({
+      libraryId: z.string().min(1),
+      sourcesPath: z.string().min(1).nullable().optional(),
+    }),
+    output: oneShotDtoSchema,
+  },
+
+  workers_ping: {
+    experimental_description: "Send JSON-RPC ping to all active pooled workers.",
+    input: z.object({}),
+    output: z.object({
+      results: z.array(
+        z.object({
+          profileKey: z.string(),
+          libraryId: z.string(),
+          ok: z.boolean(),
+          latencyMs: z.number().nullable(),
+          error: z.string().nullable(),
+        }),
+      ),
+    }),
+  },
+
+  workers_restart: {
+    experimental_description: "Gracefully stop and reset active pooled workers.",
+    input: z.object({
+      libraryId: z.string().min(1).nullable().optional(),
+    }),
+    output: z.object({
+      scope: z.string(),
+      closedWorkers: z.number().int(),
+    }),
+  },
+});
+
+export type SkillCribRpcContract = typeof skillCribRpc;

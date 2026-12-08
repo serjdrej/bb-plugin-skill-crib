@@ -10,6 +10,8 @@ import {
 import { ZodError } from "zod";
 import { buildDynamicInstructions } from "./instructions.js";
 import type { WorkerPool } from "./pool.js";
+import { RPC_TAG_STATE, RPC_TAG_WORKERS } from "./rpc-contract.js";
+import type { StateMutationEvent } from "./rpc.js";
 import {
   buildSkillCribInvocation,
   discoverRegisteredLibraries,
@@ -45,6 +47,7 @@ export interface CliDependencies {
     threadId: string,
     signal?: AbortSignal,
   ) => Promise<{ projectId: string | null; hostId: string | null }>;
+  onMutate?: (event: StateMutationEvent) => void;
   runCommand?: typeof runSkillCribCommand;
 }
 
@@ -355,6 +358,10 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
 
           const { previous, library } = await deps.store.upsertLibrary(record);
           const invalidatedWorkers = previous ? await deps.pool.invalidateLibrary(library.id) : 0;
+          deps.onMutate?.({
+            tags: invalidatedWorkers > 0 ? [RPC_TAG_STATE, RPC_TAG_WORKERS] : [RPC_TAG_STATE],
+            libraryId: library.id,
+          });
           const exists = dirExists(library.path);
           const action = previous ? "Updated" : "Added";
           const warning = exists ? "" : "\nWarning: directory does not currently exist on disk.";
@@ -404,6 +411,10 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           }
 
           const closedWorkers = await deps.pool.invalidateLibrary(id);
+          deps.onMutate?.({
+            tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
+            libraryId: id,
+          });
           return reply(
             input.options.json,
             {
@@ -466,6 +477,10 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
               imported.push(library);
               existingByPath.set(library.path, library.id);
             }
+          }
+
+          if (imported.length > 0) {
+            deps.onMutate?.({ tags: [RPC_TAG_STATE] });
           }
 
           const rows = discovery.libraries.map((item) => ({
@@ -648,6 +663,10 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             for (const libId of affectedLibraryIds) {
               await deps.pool.invalidateLibrary(libId);
             }
+            deps.onMutate?.({
+              tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
+              ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
+            });
             return reply(
               input.options.json,
               { target, binding },
@@ -715,6 +734,10 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           for (const libId of result.affectedLibraryIds) {
             await deps.pool.invalidateLibrary(libId);
           }
+          deps.onMutate?.({
+            tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
+            ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
+          });
 
           const summary = result.binding.entries.map(formatEntrySummary).join(" | ");
           return reply(
@@ -760,6 +783,10 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           for (const libId of result.affectedLibraryIds) {
             await deps.pool.invalidateLibrary(libId);
           }
+          deps.onMutate?.({
+            tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
+            ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
+          });
           return reply(
             input.options.json,
             { target, removed: true, remaining: result.remaining },
@@ -1139,6 +1166,7 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           const closed = libId
             ? await deps.pool.invalidateLibrary(libId)
             : await deps.pool.invalidateAll();
+          deps.onMutate?.({ tags: [RPC_TAG_WORKERS], ...(libId ? { libraryId: libId } : {}) });
           return reply(
             input.options.json,
             { scope: libId ?? "all", closedWorkers: closed },

@@ -6,18 +6,22 @@ import type {
 import { z } from "zod";
 import { createSkillCribCli } from "./src/cli.js";
 import { buildDynamicInstructions } from "./src/instructions.js";
+import { createSkillMentionProvider, type ThreadProjectLookupResult } from "./src/mentions.js";
 import {
   CircuitOpenError,
   WorkerPool,
   type InvocationBuilder,
   type WorkerProfile,
 } from "./src/pool.js";
+import { RPC_TAG_STATE, RPC_TAG_WORKERS, skillCribRpc } from "./src/rpc-contract.js";
+import { createSkillCribRpcHandlers, type StateMutationEvent } from "./src/rpc.js";
 import type { runSkillCribCommand } from "./src/runner.js";
 import {
   DEFAULT_RUNTIME_SETTINGS,
   SKILL_CRIB_TOOL_NAMES,
   TOOL_DESCRIPTIONS,
   buildAdvertisedToolParameters,
+  isValidAbsolutePath,
   readSkillResourceZodSchema,
   readSkillZodSchema,
   searchSkillsZodSchema,
@@ -32,7 +36,7 @@ import {
 } from "./src/store.js";
 import { WorkerError } from "./src/worker.js";
 
-const MAX_THREAD_HOST_CACHE = 512;
+const MAX_THREAD_CACHE = 512;
 
 export interface SkillCribPluginOptions {
   buildInvocation?: InvocationBuilder;
@@ -66,18 +70,31 @@ function toRuntimeSettings(raw: {
   };
 }
 
+function setBoundedCache(cache: Map<string, string>, key: string, value: string): void {
+  if (!key || !value) return;
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_THREAD_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
 export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
   return async function plugin(bb: BbPluginApi): Promise<void> {
     const settingsHandle = bb.settings.define({
       command: {
         type: "string",
-        label: "skill-crib runner command",
+        label: "Runner command",
+        description: "Executable used to launch skill-crib (for example `uvx` or an absolute path to `skill-crib`).",
         default: DEFAULT_RUNTIME_SETTINGS.command,
         experimental_schema: z.string().refine((v) => v.trim().length > 0, "Command cannot be blank"),
       },
       packageSpec: {
         type: "string",
-        label: "uvx package spec (used when command is uvx)",
+        label: "uvx package spec",
+        description: "Package requirement passed to `uvx --from=<spec> skill-crib` when Runner command is `uvx`.",
         default: DEFAULT_RUNTIME_SETTINGS.packageSpec,
         experimental_schema: z
           .string()
@@ -87,32 +104,43 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       requestTimeoutMs: {
         type: "number",
         label: "Per-call timeout (ms)",
+        description: "Timeout in milliseconds for each `search_skills`, `read_skill`, or `read_skill_resource` call.",
         default: DEFAULT_RUNTIME_SETTINGS.requestTimeoutMs,
         experimental_schema: z.number().int().min(1_000).max(120_000),
       },
       startupTimeoutMs: {
         type: "number",
         label: "Worker startup timeout (ms)",
+        description: "Timeout in milliseconds while spawning and initializing a pooled `skill-crib serve` worker.",
         default: DEFAULT_RUNTIME_SETTINGS.startupTimeoutMs,
         experimental_schema: z.number().int().min(2_000).max(120_000),
       },
       workerIdleTtlMs: {
         type: "number",
-        label: "Idle worker TTL (ms, 0 = disabled)",
+        label: "Idle worker TTL (ms)",
+        description: "Milliseconds before an idle pooled worker is closed automatically. Set to 0 to disable idle eviction.",
         default: DEFAULT_RUNTIME_SETTINGS.workerIdleTtlMs,
         experimental_schema: z.number().int().min(0).max(86_400_000),
       },
       maxWorkers: {
         type: "number",
-        label: "Max pooled skill-crib workers",
+        label: "Max pooled workers",
+        description: "Maximum number of concurrent pooled `skill-crib serve` worker processes kept alive.",
         default: DEFAULT_RUNTIME_SETTINGS.maxWorkers,
         experimental_schema: z.number().int().min(1).max(32),
       },
       stateHome: {
         type: "string",
-        label: "Optional SKILL_CRIB_HOME override",
+        label: "SKILL_CRIB_HOME override",
+        description: "Optional absolute directory path forwarded as `SKILL_CRIB_HOME` to `skill-crib` processes. Leave blank for the default location.",
         default: DEFAULT_RUNTIME_SETTINGS.stateHome,
-        experimental_schema: z.string().max(1024),
+        experimental_schema: z
+          .string()
+          .max(1024)
+          .refine(
+            (v) => v.trim().length === 0 || isValidAbsolutePath(v.trim()),
+            "Expected an empty string or a valid absolute path",
+          ),
       },
     });
 
@@ -125,20 +153,21 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       settings: currentSettings,
       log: bb.log,
       buildInvocation: options?.buildInvocation,
+      onWorkersChanged: () => {
+        bb.rpc.experimental_invalidate([RPC_TAG_WORKERS]);
+      },
     });
 
     const threadHostCache = new Map<string, string>();
+    const threadProjectCache = new Map<string, string>();
     let cachedPrimaryHostId: string | null = null;
 
     function rememberThreadHost(threadId: string, hostId: string): void {
-      if (!threadId || !hostId) return;
-      threadHostCache.delete(threadId);
-      threadHostCache.set(threadId, hostId);
-      while (threadHostCache.size > MAX_THREAD_HOST_CACHE) {
-        const oldest = threadHostCache.keys().next().value;
-        if (oldest === undefined) break;
-        threadHostCache.delete(oldest);
-      }
+      setBoundedCache(threadHostCache, threadId, hostId);
+    }
+
+    function rememberThreadProject(threadId: string, projectId: string): void {
+      setBoundedCache(threadProjectCache, threadId, projectId);
     }
 
     async function getPrimaryHostId(): Promise<string | null> {
@@ -158,42 +187,87 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
 
     async function getThreadInfo(
       threadId: string,
-      options?: { signal?: AbortSignal; fresh?: boolean },
+      opts?: { signal?: AbortSignal; fresh?: boolean },
     ): Promise<{ projectId: string | null; hostId: string | null }> {
       try {
-        const thread = await bb.sdk.threads.get({ threadId, signal: options?.signal });
+        const thread = await bb.sdk.threads.get({ threadId, signal: opts?.signal });
         const projectId = typeof thread.projectId === "string" ? thread.projectId : null;
+        if (projectId) {
+          rememberThreadProject(threadId, projectId);
+        }
         const envId = thread.environmentId;
         if (!envId) {
-          if (options?.fresh) threadHostCache.delete(threadId);
+          if (opts?.fresh) threadHostCache.delete(threadId);
           return { projectId, hostId: null };
         }
         const env = await bb.sdk.environments.get({
           environmentId: envId,
-          signal: options?.signal,
+          signal: opts?.signal,
         });
         const hostId = typeof env.hostId === "string" && env.hostId.length > 0 ? env.hostId : null;
         if (hostId) {
           rememberThreadHost(threadId, hostId);
-        } else if (options?.fresh) {
+        } else if (opts?.fresh) {
           threadHostCache.delete(threadId);
         }
         return { projectId, hostId };
       } catch {
-        return { projectId: null, hostId: null };
+        return {
+          projectId: threadProjectCache.get(threadId) ?? null,
+          hostId: opts?.fresh ? null : (threadHostCache.get(threadId) ?? null),
+        };
       }
     }
 
     async function getThreadHostId(
       threadId: string,
-      options?: { signal?: AbortSignal; fresh?: boolean },
+      opts?: { signal?: AbortSignal; fresh?: boolean },
     ): Promise<string | null> {
-      if (!options?.fresh) {
+      if (!opts?.fresh) {
         const cached = threadHostCache.get(threadId);
         if (cached) return cached;
       }
-      const info = await getThreadInfo(threadId, options);
+      const info = await getThreadInfo(threadId, opts);
       return info.hostId;
+    }
+
+    async function getThreadProjectId(
+      threadId: string,
+      signal?: AbortSignal,
+    ): Promise<ThreadProjectLookupResult> {
+      try {
+        const thread = await bb.sdk.threads.get({ threadId, signal });
+        const projectId = typeof thread.projectId === "string" ? thread.projectId : null;
+        if (projectId) {
+          rememberThreadProject(threadId, projectId);
+        }
+        return { ok: true, projectId };
+      } catch {
+        const cached = threadProjectCache.get(threadId);
+        if (cached !== undefined) {
+          return { ok: true, projectId: cached };
+        }
+        return { ok: false };
+      }
+    }
+
+    const mentionController = createSkillMentionProvider({
+      store,
+      pool,
+      log: bb.log,
+      getThreadProjectId,
+      rememberThreadProject,
+    });
+
+    function notifyStateMutation(event: StateMutationEvent): void {
+      mentionController.invalidate({
+        libraryId: event.libraryId,
+        threadId: event.threadId,
+        projectId: event.projectId,
+      });
+      if (event.tags.length > 0) {
+        bb.rpc.experimental_invalidate(event.tags);
+      }
     }
 
     function selectEntryForCall(
@@ -350,6 +424,7 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
     // 2. Synchronous per-session tool/skill selection & parameter schema narrowing.
     bb.agents.configure((context) => {
       rememberThreadHost(context.thread.id, context.host.id);
+      rememberThreadProject(context.thread.id, context.project.id);
 
       const resolved = store.resolveBinding({
         threadId: context.thread.id,
@@ -376,7 +451,29 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       return buildDynamicInstructions(resolved);
     });
 
-    // 4. Declarative CLI (`bb skill-crib ...`).
+    // 4. Register `@skill` composer mention provider.
+    bb.ui.registerMentionProvider(mentionController.registration);
+
+    // 5. Register live typed RPC surface for the plugin UI.
+    bb.rpc.register(
+      skillCribRpc,
+      createSkillCribRpcHandlers({
+        store,
+        pool,
+        mentions: mentionController,
+        getSettings: () => currentSettings,
+        getPrimaryHostId,
+        getThreadInfo: (threadId, signal) => getThreadInfo(threadId, { signal, fresh: true }),
+        getThreadProjectId,
+        onMutate: notifyStateMutation,
+        runCommand: options?.runCommand,
+      }),
+      {
+        experimental_description: "Manage skill-crib libraries, bindings, skill browsing, operations, and pooled workers.",
+      },
+    );
+
+    // 6. Declarative CLI (`bb skill-crib ...`).
     bb.cli.register(
       createSkillCribCli({
         store,
@@ -384,28 +481,43 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
         getSettings: () => currentSettings,
         getPrimaryHostId,
         getThreadInfo: (threadId, signal) => getThreadInfo(threadId, { signal, fresh: true }),
+        onMutate: notifyStateMutation,
         runCommand: options?.runCommand,
       }),
     );
 
-    // 5. React to live settings edits without requiring plugin reload.
+    // 7. React to live settings edits without requiring plugin reload.
     settingsHandle.onChange((next) => {
       currentSettings = toRuntimeSettings(next);
-      void pool.updateSettings(currentSettings).catch((error) => {
-        bb.log.warn(
-          `Failed to apply updated settings to worker pool: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
+      void pool
+        .updateSettings(currentSettings)
+        .then(() => {
+          notifyStateMutation({ tags: [RPC_TAG_STATE, RPC_TAG_WORKERS] });
+        })
+        .catch((error) => {
+          bb.log.warn(
+            `Failed to apply updated settings to worker pool: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
     });
 
-    // 6. Clean up thread-scoped bindings & host cache on thread/environment lifecycle changes.
+    // 8. Clean up thread-scoped bindings & host caches on lifecycle changes.
     bb.events.on("thread.deleted", ({ thread }) => {
       threadHostCache.delete(thread.id);
-      void store.cleanupDeletedThread(thread.id).catch((error) => {
-        bb.log.warn(
-          `Failed to clean up binding for deleted thread ${thread.id}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
+      threadProjectCache.delete(thread.id);
+      mentionController.invalidate({ threadId: thread.id });
+      void store
+        .cleanupDeletedThread(thread.id)
+        .then((removed) => {
+          if (removed) {
+            bb.rpc.experimental_invalidate([RPC_TAG_STATE]);
+          }
+        })
+        .catch((error) => {
+          bb.log.warn(
+            `Failed to clean up binding for deleted thread ${thread.id}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
     });
     bb.events.on("thread.archived", ({ thread }) => {
       threadHostCache.delete(thread.id);
@@ -416,10 +528,22 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
     bb.events.on("experimental_environment.removed", () => {
       threadHostCache.clear();
     });
+    bb.events.on("experimental_host.deleted", ({ host }) => {
+      if (cachedPrimaryHostId === host.id) {
+        cachedPrimaryHostId = null;
+      }
+      for (const [threadId, hostId] of [...threadHostCache.entries()]) {
+        if (hostId === host.id) {
+          threadHostCache.delete(threadId);
+        }
+      }
+    });
 
-    // 7. Dispose all pooled worker processes cleanly on unload/reload/shutdown.
+    // 9. Dispose all pooled worker processes cleanly on unload/reload/shutdown.
     bb.onDispose(async () => {
       threadHostCache.clear();
+      threadProjectCache.clear();
+      mentionController.invalidate();
       await pool.dispose();
       bb.log.info("disposed");
     });

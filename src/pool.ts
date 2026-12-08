@@ -71,6 +71,7 @@ export class WorkerPool {
   private settings: PluginRuntimeSettings;
   private readonly log: WorkerLogger;
   private readonly buildInvocation: InvocationBuilder;
+  private readonly onWorkersChanged?: () => void;
   private readonly workers = new Map<string, SkillCribWorker>();
   private readonly crashHistory = new Map<string, { timestamps: number[]; lastStderr: string | null }>();
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -80,11 +81,22 @@ export class WorkerPool {
     settings: PluginRuntimeSettings;
     log: WorkerLogger;
     buildInvocation?: InvocationBuilder;
+    onWorkersChanged?: () => void;
   }) {
     this.settings = { ...args.settings };
     this.log = args.log;
     this.buildInvocation = args.buildInvocation ?? defaultInvocationBuilder;
+    this.onWorkersChanged = args.onWorkersChanged;
     this.resetIdleSweepTimer();
+  }
+
+  private notifyWorkersChanged(): void {
+    if (this.disposed || !this.onWorkersChanged) return;
+    try {
+      this.onWorkersChanged();
+    } catch {
+      // Never allow listener failures to break pool operations.
+    }
   }
 
   get currentSettings(): PluginRuntimeSettings {
@@ -149,12 +161,17 @@ export class WorkerPool {
       : this.settings.maxWorkers;
     if (this.workers.size <= limit) return;
 
+    let evicted = 0;
     for (const [key, worker] of this.workers.entries()) {
       if (this.workers.size <= limit) break;
       if (worker.isIdle) {
         this.workers.delete(key);
         void worker.close();
+        evicted += 1;
       }
+    }
+    if (evicted > 0) {
+      this.notifyWorkersChanged();
     }
   }
 
@@ -170,6 +187,9 @@ export class WorkerPool {
         void worker.close();
         evicted += 1;
       }
+    }
+    if (evicted > 0) {
+      this.notifyWorkersChanged();
     }
     return evicted;
   }
@@ -203,12 +223,14 @@ export class WorkerPool {
       onUnexpectedExit: (failedWorker) => {
         if (this.workers.get(key) === failedWorker) {
           this.workers.delete(key);
+          this.notifyWorkersChanged();
         }
         this.recordCrash(key, failedWorker.lastStderrLine);
       },
     });
 
     this.workers.set(key, worker);
+    this.notifyWorkersChanged();
     return { key, worker };
   }
 
@@ -234,6 +256,7 @@ export class WorkerPool {
             (worker.currentState === "closing" || worker.currentState === "closed")
           ) {
             this.workers.delete(key);
+            this.notifyWorkersChanged();
           }
           const retriableFailure =
             attempt === 0 &&
