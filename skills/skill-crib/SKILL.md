@@ -1,0 +1,42 @@
+---
+name: skill-crib
+description: Manage skill-crib libraries, project/thread scope bindings, search indexes, and health diagnostics via `bb skill-crib`.
+---
+
+# Skill Crib BB Plugin
+
+Use this skill when inspecting or managing skill-crib library bindings, indexes, or health in BB.
+
+## Reading skills in a bound thread
+
+When a project or thread is bound to one or more skill-crib libraries, BB exposes three native tools directly to the session:
+
+- `search_skills` — find skills by task or domain words.
+- `read_skill` — read a skill (`auto` returns an outline for bodies over 4096 bytes when smaller; pass `section="<heading>"` or `mode="full"`).
+- `read_skill_resource` — read a file listed in a skill's `resources` array.
+
+If multiple libraries are bound to the session, pass the required `library` parameter matching one of the bound library IDs listed in the session instructions.
+
+## CLI commands (`bb skill-crib`)
+
+Library paths live on the BB server host where `skill-crib serve` workers execute. Changes to bindings take effect on the next session start or resume.
+
+- `bb skill-crib library list [--json]` — list registered libraries.
+- `bb skill-crib library discover [--import] [--json]` — read-only inspection of `~/.skill-crib/config.json`.
+- `bb skill-crib library add <id> [--path <dir>] [--scope <prefix> | --clear-scopes] [--aliases <file> | --clear-aliases] [--lexicon <tag-or-path> | --clear-lexicons] [--instructions-note <text> | --clear-instructions-note] [--sources <file> | --clear-sources] [--host <hostId> | --clear-host]` — register or update a library (preserves unspecified fields on update; `--path` is required when creating).
+- `bb skill-crib library remove <id> [--force]` — remove a library.
+- `bb skill-crib bindings [--project <id> | --thread <id>] [--json]` — inspect bindings.
+- `bb skill-crib bind (--project <id> | --thread <id>) (--library <id> [--scope <prefix> | --clear-scopes] [--aliases <file> | --clear-aliases] [--lexicon <tag-or-path> | --clear-lexicons] [--instructions-note <text> | --clear-instructions-note] [--expose-skill-root] [--append] | --disable)` — bind/override scopes or opt a thread out.
+- `bb skill-crib unbind (--project <id> | --thread <id>) [--library <id>]` — remove a binding or detach one library.
+- `bb skill-crib resolve [--project <id>] [--thread <id>] [--host <hostId>] [--json]` — preview resolved tools, scopes, `expose_skill_root` gating, and instructions.
+- `bb skill-crib index <library-id> [--allow-unavailable] [--aliases <file>] [--lexicon <tag-or-path>]...` — rebuild search index via `skill-crib index`.
+- `bb skill-crib doctor [<library-id>] [--aliases <file>] [--lexicon <tag-or-path>]... [--prune]` — inspect state health via `skill-crib doctor`.
+- `bb skill-crib check <library-id> [--sources <file>]` — check upstream source drift via `skill-crib check` (exit 0 = up-to-date, exit 3 = drift).
+- `bb skill-crib status [--ping] [--json]` — inspect settings and active pooled workers.
+- `bb skill-crib restart [<library-id>]` — gracefully restart pooled workers.
+
+## Operating constraints
+
+- Never edit a skill library through `skill-crib` tools; the tool surface is strictly read-only.
+- `--expose-skill-root` is opt-in and only active when the thread's execution host matches the library's host.
+- Thread-level bindings override project bindings for that specific thread; use `bb skill-crib bind --thread <id> --disable` to opt a thread out of its project's binding.

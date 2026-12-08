@@ -1,21 +1,18 @@
-Keep a todo list beside the work it belongs to, in the sidebar and in
-your agent threads.
+Attach curated [skill-crib](https://github.com/serjdrej/skill-crib) libraries directly to BB projects and threads without configuring MCP servers per provider or paying token overhead on unbound projects.
 
 ## What you get
 
-- An **Example todos** page in the left sidebar that adds, completes, and
-  removes todos.
-- A `bb skill-crib` command that does the same from a terminal.
-- Live updates, so a change made in one place reaches every open page at once.
+- Three native agent tools (`search_skills`, `read_skill`, `read_skill_resource`) exposed only to projects or threads that have an active binding.
+- Dynamic system instructions injected only when bound, reflecting active scopes, operator notes, and multiple bound libraries when configured.
+- Persistent pooled `skill-crib serve` stdio workers keyed by resolved profile for low-latency calls, automatic crash recovery, idle eviction, and clean teardown on reload.
+- Cross-machine safety: workers run on the BB server host beside the libraries so threads on remote hosts work transparently, while `--expose-skill-root` is enabled only when the calling thread runs on the same host as the library.
+- A full `bb skill-crib` CLI for registering libraries, binding scopes to projects or threads, inspecting resolved configs, and delegating `index`, `doctor`, and `check` directly to `skill-crib`.
 
 ## How it works
 
-The todos live in this plugin's own storage on the BB server, one list per
-installation. Nothing leaves the machine, and the plugin needs no account, API
-key, or external service.
+All `SKILL.md` parsing, scoping, aliases, IDF ranking, section slicing, path containment, and indexing stay in `skill-crib`. This plugin stores library references and per-project or per-thread bindings in BB server storage and routes native tool calls to pooled `skill-crib serve` subprocesses over JSON-RPC 2.0 stdio. Unbound projects receive zero tools, zero skills, and zero instruction tokens.
 
-## For agents
+## Requirements
 
-The bundled skill tells an agent to read the list with `bb skill-crib list`, add
-one todo at a time with `bb skill-crib add`, and close finished work with
-`bb skill-crib done`.
+- `uvx` (from [uv](https://docs.astral.sh/uv/)) or an installed `skill-crib` (`>=0.2.1,<0.3`) binary available on the BB server host.
+- One or more local skill libraries accessible on the BB server host.

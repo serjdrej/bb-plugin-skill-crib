@@ -1,0 +1,1153 @@
+import { statSync } from "node:fs";
+import {
+  PluginCliError,
+  cliCommand,
+  defineCli,
+  type PluginCliContext,
+  type PluginCliRegistration,
+  type PluginCliResult,
+} from "@get-bb/plugin-sdk";
+import { ZodError } from "zod";
+import { buildDynamicInstructions } from "./instructions.js";
+import type { WorkerPool } from "./pool.js";
+import {
+  buildSkillCribInvocation,
+  discoverRegisteredLibraries,
+  runSkillCribCommand,
+  type OneShotResult,
+} from "./runner.js";
+import {
+  SKILL_CRIB_TOOL_NAMES,
+  absolutePathSchema,
+  buildAdvertisedToolParameters,
+  instructionsNoteSchema,
+  lexiconsArraySchema,
+  libraryBindingEntrySchema,
+  libraryConfigSchema,
+  libraryIdSchema,
+  scopesArraySchema,
+  type LibraryBindingEntry,
+  type LibraryConfig,
+  type PluginRuntimeSettings,
+} from "./schema.js";
+import {
+  resolveEffectiveExposeSkillRoot,
+  type BindingTarget,
+  type ConfigStore,
+} from "./store.js";
+
+export interface CliDependencies {
+  store: ConfigStore;
+  pool: WorkerPool;
+  getSettings: () => PluginRuntimeSettings;
+  getPrimaryHostId: () => Promise<string | null>;
+  getThreadInfo: (
+    threadId: string,
+    signal?: AbortSignal,
+  ) => Promise<{ projectId: string | null; hostId: string | null }>;
+  runCommand?: typeof runSkillCribCommand;
+}
+
+function reply(json: boolean, payload: unknown, text: string, exitCode = 0): PluginCliResult {
+  return {
+    exitCode,
+    stdout: json ? JSON.stringify(payload, null, 2) : text,
+  };
+}
+
+function formatZodIssue(error: ZodError): string {
+  const first = error.issues[0];
+  if (!first) return error.message;
+  const path = first.path.length > 0 ? `${first.path.join(".")}: ` : "";
+  return `${path}${first.message}`;
+}
+
+function wrapValidationError(error: unknown): never {
+  if (error instanceof PluginCliError) throw error;
+  if (error instanceof ZodError) {
+    throw new PluginCliError(formatZodIssue(error), { code: "invalid_value" });
+  }
+  if (error instanceof Error) {
+    throw new PluginCliError(error.message, { code: "invalid_value" });
+  }
+  throw new PluginCliError(String(error), { code: "invalid_value" });
+}
+
+function requireTarget(
+  options: { project?: string; thread?: string },
+  ctx: PluginCliContext,
+  commandName: string,
+): BindingTarget {
+  if (options.thread) return { kind: "thread", id: options.thread };
+  if (options.project) return { kind: "project", id: options.project };
+
+  const hints: string[] = [];
+  if (ctx.projectId) hints.push(`--project ${ctx.projectId}`);
+  if (ctx.threadId) hints.push(`--thread ${ctx.threadId}`);
+  const hint =
+    hints.length > 0
+      ? `Pass ${hints.join(" or ")} to specify the target for \`bb skill-crib ${commandName}\`.`
+      : `Pass --project <project-id> or --thread <thread-id>.`;
+
+  throw new PluginCliError("Missing target: pass either --project <id> or --thread <id>.", {
+    code: "missing_required",
+    hint,
+  });
+}
+
+function dirExists(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function formatLibraryRow(lib: LibraryConfig, bindingCount: number): string {
+  const status = dirExists(lib.path) ? "ok" : "missing";
+  const parts = [`${lib.id}  [${status}]  ${lib.path}`];
+  if (lib.defaultScopes && lib.defaultScopes.length > 0) {
+    parts.push(`scopes=${lib.defaultScopes.join(",")}`);
+  }
+  if (lib.sourcesPath) {
+    parts.push(`sources=${lib.sourcesPath}`);
+  }
+  if (lib.hostId) {
+    parts.push(`host=${lib.hostId}`);
+  }
+  parts.push(`bindings=${bindingCount}`);
+  return parts.join("  ");
+}
+
+function formatEntrySummary(entry: LibraryBindingEntry): string {
+  const details: string[] = [entry.library];
+  if (entry.scopes && entry.scopes.length > 0) {
+    details.push(`scopes=[${entry.scopes.join(", ")}]`);
+  } else if (entry.scopes === null) {
+    details.push("scopes=<cleared>");
+  }
+  if (entry.aliases) details.push(`aliases=${entry.aliases}`);
+  if (entry.lexicons && entry.lexicons.length > 0) {
+    details.push(`lexicons=[${entry.lexicons.join(", ")}]`);
+  }
+  if (entry.exposeSkillRoot) details.push("expose_skill_root=on");
+  if (entry.instructionsNote) details.push(`note=${JSON.stringify(entry.instructionsNote)}`);
+  return details.join(" ");
+}
+
+function formatOneShotResult(
+  commandLabel: string,
+  result: OneShotResult,
+  json: boolean,
+): PluginCliResult {
+  if (json) {
+    return {
+      exitCode: result.exitCode,
+      stdout: JSON.stringify(
+        {
+          command: commandLabel,
+          exitCode: result.exitCode,
+          status: result.status,
+          timedOut: result.timedOut,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          stdoutTruncated: result.stdoutTruncated,
+          stderrTruncated: result.stderrTruncated,
+        },
+        null,
+        2,
+      ),
+    };
+  }
+  return {
+    exitCode: result.exitCode,
+    stdout: result.stdout.trimEnd(),
+    stderr: result.stderr.trimEnd(),
+  };
+}
+
+export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration {
+  const execCommand = deps.runCommand ?? runSkillCribCommand;
+
+  return defineCli({
+    name: "skill-crib",
+    summary: "Manage skill-crib libraries, project/thread bindings, indexes, and pooled workers",
+    description:
+      "Library paths live on the BB server host where skill-crib workers run. " +
+      "Tool and instruction changes take effect on the next agent session start or resume.",
+    commands: {
+      "library list": cliCommand({
+        summary: "List registered skill libraries",
+        options: {
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        run(input) {
+          const libs = deps.store.listLibraries();
+          const enriched = libs.map((lib) => ({
+            ...lib,
+            existsOnDisk: dirExists(lib.path),
+            bindings: deps.store.listBindingsForLibrary(lib.id),
+          }));
+          const text =
+            enriched.length === 0
+              ? "No skill libraries registered. Run `bb skill-crib library discover` or `bb skill-crib library add <id> --path <dir>`."
+              : enriched
+                  .map((item) => formatLibraryRow(item, item.bindings.length))
+                  .join("\n");
+          return reply(input.options.json, { libraries: enriched }, text);
+        },
+      }),
+
+      "library add": cliCommand({
+        summary: "Register or update a local skill library on the BB server host (preserves unspecified fields on update)",
+        positionals: [
+          {
+            name: "id",
+            description: "Library slug matching ^[a-z0-9][a-z0-9_-]{0,63}$",
+            required: true,
+          },
+        ],
+        options: {
+          path: {
+            type: "string",
+            description: "Absolute path to the skill library directory on the BB server host (required when creating a new library)",
+          },
+          description: {
+            type: "string",
+            description: "Short library summary (<=240 chars)",
+          },
+          "clear-description": {
+            type: "boolean",
+            description: "Clear stored description on update",
+          },
+          scope: {
+            type: "string",
+            repeatable: true,
+            split: ",",
+            aliases: ["scopes"],
+            description: "Default NFC skill-id prefix scope (repeatable or comma-separated)",
+          },
+          "clear-scopes": {
+            type: "boolean",
+            description: "Clear stored defaultScopes on update",
+          },
+          aliases: {
+            type: "string",
+            description: "Default absolute path to an aliases.json file",
+          },
+          "clear-aliases": {
+            type: "boolean",
+            description: "Clear stored defaultAliases on update",
+          },
+          lexicon: {
+            type: "string",
+            repeatable: true,
+            split: ",",
+            aliases: ["lexicons"],
+            description: "Default language pack tag or .json path (repeatable)",
+          },
+          "clear-lexicons": {
+            type: "boolean",
+            description: "Clear stored defaultLexicons on update",
+          },
+          "instructions-note": {
+            type: "string",
+            aliases: ["note"],
+            description: "Default single-line operator note (1..300 chars)",
+          },
+          "clear-instructions-note": {
+            type: "boolean",
+            description: "Clear stored defaultInstructionsNote on update",
+          },
+          sources: {
+            type: "string",
+            description: "Absolute path to sources.json for `bb skill-crib check`",
+          },
+          "clear-sources": {
+            type: "boolean",
+            description: "Clear stored sourcesPath on update",
+          },
+          host: {
+            type: "string",
+            aliases: ["host-id"],
+            description: "Explicit BB hostId where this library resides (defaults to server primaryHostId)",
+          },
+          "clear-host": {
+            type: "boolean",
+            description: "Clear explicit hostId so the library falls back to server primaryHostId",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        constraints: [
+          { kind: "at-most-one", options: ["description", "clear-description"] },
+          { kind: "at-most-one", options: ["scope", "clear-scopes"] },
+          { kind: "at-most-one", options: ["aliases", "clear-aliases"] },
+          { kind: "at-most-one", options: ["lexicon", "clear-lexicons"] },
+          { kind: "at-most-one", options: ["instructions-note", "clear-instructions-note"] },
+          { kind: "at-most-one", options: ["sources", "clear-sources"] },
+          { kind: "at-most-one", options: ["host", "clear-host"] },
+        ],
+        async run(input) {
+          const existing = deps.store.getLibrary(input.positionals.id);
+          const resolvedPath =
+            input.options.path !== undefined ? input.options.path : existing?.path;
+          if (resolvedPath === undefined) {
+            throw new PluginCliError(
+              `Missing required option --path <dir> when registering new library ${JSON.stringify(input.positionals.id)}.`,
+              { code: "missing_required" },
+            );
+          }
+
+          const merged: Record<string, unknown> = {
+            ...(existing ? { ...existing } : {}),
+            id: input.positionals.id,
+            path: resolvedPath,
+          };
+
+          if (input.options["clear-host"]) {
+            delete merged.hostId;
+          } else if (input.options.host !== undefined) {
+            merged.hostId = input.options.host;
+          }
+
+          if (input.options["clear-description"]) {
+            delete merged.description;
+          } else if (input.options.description !== undefined) {
+            merged.description = input.options.description;
+          }
+
+          if (input.options["clear-scopes"]) {
+            delete merged.defaultScopes;
+          } else if (input.options.scope.length > 0) {
+            merged.defaultScopes = input.options.scope;
+          }
+
+          if (input.options["clear-aliases"]) {
+            delete merged.defaultAliases;
+          } else if (input.options.aliases !== undefined) {
+            merged.defaultAliases = input.options.aliases;
+          }
+
+          if (input.options["clear-lexicons"]) {
+            delete merged.defaultLexicons;
+          } else if (input.options.lexicon.length > 0) {
+            merged.defaultLexicons = input.options.lexicon;
+          }
+
+          if (input.options["clear-instructions-note"]) {
+            delete merged.defaultInstructionsNote;
+          } else if (input.options["instructions-note"] !== undefined) {
+            merged.defaultInstructionsNote = input.options["instructions-note"];
+          }
+
+          if (input.options["clear-sources"]) {
+            delete merged.sourcesPath;
+          } else if (input.options.sources !== undefined) {
+            merged.sourcesPath = input.options.sources;
+          }
+
+          let record: LibraryConfig;
+          try {
+            record = libraryConfigSchema.parse(merged);
+          } catch (error) {
+            wrapValidationError(error);
+          }
+
+          const { previous, library } = await deps.store.upsertLibrary(record);
+          const invalidatedWorkers = previous ? await deps.pool.invalidateLibrary(library.id) : 0;
+          const exists = dirExists(library.path);
+          const action = previous ? "Updated" : "Added";
+          const warning = exists ? "" : "\nWarning: directory does not currently exist on disk.";
+          return reply(
+            input.options.json,
+            {
+              action: previous ? "updated" : "added",
+              library,
+              existsOnDisk: exists,
+              invalidatedWorkers,
+            },
+            `${action} library ${library.id} -> ${library.path}${warning}`,
+          );
+        },
+      }),
+
+      "library remove": cliCommand({
+        summary: "Remove a registered skill library",
+        positionals: [{ name: "id", description: "Registered library id", required: true }],
+        options: {
+          force: {
+            type: "boolean",
+            description: "Also remove references to this library from existing bindings",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input) {
+          const id = input.positionals.id;
+          let outcome;
+          try {
+            outcome = await deps.store.removeLibrary(id, { force: input.options.force });
+          } catch (error) {
+            throw new PluginCliError(
+              error instanceof Error ? error.message : String(error),
+              {
+                code: "library_in_use",
+                hint: `Pass --force to remove ${id} and clean up its bindings.`,
+              },
+            );
+          }
+
+          if (!outcome.removed) {
+            throw new PluginCliError(`Unknown library ${JSON.stringify(id)}.`, {
+              code: "library_not_found",
+              hint: "Run `bb skill-crib library list` to see registered libraries.",
+            });
+          }
+
+          const closedWorkers = await deps.pool.invalidateLibrary(id);
+          return reply(
+            input.options.json,
+            {
+              removed: true,
+              id,
+              cleanedTargets: outcome.cleanedTargets,
+              closedWorkers,
+            },
+            `Removed library ${id}` +
+              (outcome.cleanedTargets.length > 0
+                ? ` and cleaned ${outcome.cleanedTargets.length} binding(s)`
+                : "") +
+              ".",
+          );
+        },
+      }),
+
+      "library discover": cliCommand({
+        summary: "Read-only discovery of libraries in skill-crib's config.json (optionally --import)",
+        options: {
+          import: {
+            type: "boolean",
+            description: "Register discovered libraries not already present in the plugin",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input) {
+          const discovery = discoverRegisteredLibraries(deps.getSettings());
+          if (discovery.error) {
+            throw new PluginCliError(
+              `Failed to read ${discovery.configPath}: ${discovery.error}`,
+              { code: "registry_unreadable" },
+            );
+          }
+
+          const existingByPath = new Map(
+            deps.store.listLibraries().map((lib) => [lib.path, lib.id]),
+          );
+          const imported: LibraryConfig[] = [];
+
+          if (input.options.import) {
+            for (const item of discovery.libraries) {
+              if (existingByPath.has(item.path)) continue;
+              let candidateId = item.suggestedId;
+              let suffix = 2;
+              while (deps.store.getLibrary(candidateId) !== null) {
+                candidateId = `${item.suggestedId.slice(0, 60)}-${suffix}`;
+                suffix += 1;
+              }
+              let parsed: LibraryConfig;
+              try {
+                parsed = libraryConfigSchema.parse({
+                  id: candidateId,
+                  path: item.path,
+                });
+              } catch (error) {
+                wrapValidationError(error);
+              }
+              const { library } = await deps.store.upsertLibrary(parsed);
+              imported.push(library);
+              existingByPath.set(library.path, library.id);
+            }
+          }
+
+          const rows = discovery.libraries.map((item) => ({
+            ...item,
+            registeredAs: existingByPath.get(item.path) ?? null,
+          }));
+
+          const text = !discovery.exists
+            ? `No skill-crib config.json found at ${discovery.configPath}.`
+            : rows.length === 0
+              ? `No libraries found in ${discovery.configPath}.`
+              : [
+                  ...rows.map(
+                    (row) =>
+                      `${row.suggestedId}  [${row.existsOnDisk ? "ok" : "missing"}]  ${row.path}` +
+                      (row.registeredAs ? `  (registered as ${row.registeredAs})` : "  (not registered)"),
+                  ),
+                  ...(imported.length > 0
+                    ? [`Imported ${imported.length} library(ies): ${imported.map((l) => l.id).join(", ")}.`]
+                    : []),
+                ].join("\n");
+
+          return reply(
+            input.options.json,
+            {
+              stateRoot: discovery.stateRoot,
+              configPath: discovery.configPath,
+              exists: discovery.exists,
+              discovered: rows,
+              imported,
+            },
+            text,
+          );
+        },
+      }),
+
+      bindings: cliCommand({
+        summary: "List project and thread library bindings",
+        options: {
+          project: {
+            type: "string",
+            aliases: ["project-id"],
+            description: "Filter bindings by projectId",
+          },
+          thread: {
+            type: "string",
+            aliases: ["thread-id"],
+            description: "Filter bindings by threadId",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        constraints: [{ kind: "at-most-one", options: ["project", "thread"] }],
+        run(input) {
+          let projects = deps.store.listProjectBindings();
+          let threads = deps.store.listThreadBindings();
+          if (input.options.project !== undefined) {
+            projects = projects.filter((p) => p.projectId === input.options.project);
+            threads = [];
+          } else if (input.options.thread !== undefined) {
+            threads = threads.filter((t) => t.threadId === input.options.thread);
+            projects = [];
+          }
+
+          const lines: string[] = [];
+          for (const item of projects) {
+            const summary = item.binding.disabled
+              ? "[disabled]"
+              : item.binding.entries.map(formatEntrySummary).join(" | ");
+            lines.push(`project:${item.projectId}  ->  ${summary}`);
+          }
+          for (const item of threads) {
+            const summary = item.binding.disabled
+              ? "[disabled]"
+              : item.binding.entries.map(formatEntrySummary).join(" | ");
+            lines.push(`thread:${item.threadId}  ->  ${summary}`);
+          }
+
+          return reply(
+            input.options.json,
+            { projects, threads },
+            lines.length === 0 ? "No bindings configured." : lines.join("\n"),
+          );
+        },
+      }),
+
+      bind: cliCommand({
+        summary: "Bind a registered skill library and optional scopes to a project or thread",
+        options: {
+          library: {
+            type: "string",
+            aliases: ["lib"],
+            description: "Registered library id (required unless --disable is passed)",
+          },
+          project: {
+            type: "string",
+            aliases: ["project-id"],
+            description: "Target BB projectId",
+          },
+          thread: {
+            type: "string",
+            aliases: ["thread-id"],
+            description: "Target BB threadId (overrides project binding for this thread)",
+          },
+          scope: {
+            type: "string",
+            repeatable: true,
+            split: ",",
+            aliases: ["scopes"],
+            description: "NFC skill-id prefix scope (repeatable or comma-separated)",
+          },
+          "clear-scopes": {
+            type: "boolean",
+            description: "Explicitly clear library defaultScopes so the whole library is exposed",
+          },
+          aliases: {
+            type: "string",
+            description: "Absolute path to an aliases.json file for this binding",
+          },
+          "clear-aliases": {
+            type: "boolean",
+            description: "Explicitly clear library defaultAliases",
+          },
+          lexicon: {
+            type: "string",
+            repeatable: true,
+            split: ",",
+            aliases: ["lexicons"],
+            description: "Language pack tag or .json path (repeatable)",
+          },
+          "clear-lexicons": {
+            type: "boolean",
+            description: "Explicitly clear library defaultLexicons",
+          },
+          "instructions-note": {
+            type: "string",
+            aliases: ["note"],
+            description: "Single-line operator note appended to instructions (1..300 chars)",
+          },
+          "clear-instructions-note": {
+            type: "boolean",
+            description: "Explicitly clear library defaultInstructionsNote",
+          },
+          "expose-skill-root": {
+            type: "boolean",
+            description: "Opt-in to expose absolute skill_root when thread host matches library host",
+          },
+          append: {
+            type: "boolean",
+            description: "Add/update this library alongside existing bound libraries on the target",
+          },
+          disable: {
+            type: "boolean",
+            description: "Explicitly disable skills on this target (useful to opt one thread out of a project binding)",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        constraints: [
+          { kind: "at-most-one", options: ["project", "thread"] },
+          { kind: "at-most-one", options: ["scope", "clear-scopes"] },
+          { kind: "at-most-one", options: ["aliases", "clear-aliases"] },
+          { kind: "at-most-one", options: ["lexicon", "clear-lexicons"] },
+          { kind: "at-most-one", options: ["instructions-note", "clear-instructions-note"] },
+          { kind: "at-most-one", options: ["disable", "library"] },
+          { kind: "at-most-one", options: ["disable", "append"] },
+          { kind: "at-most-one", options: ["disable", "scope"] },
+          { kind: "at-most-one", options: ["disable", "clear-scopes"] },
+          { kind: "at-most-one", options: ["disable", "aliases"] },
+          { kind: "at-most-one", options: ["disable", "clear-aliases"] },
+          { kind: "at-most-one", options: ["disable", "lexicon"] },
+          { kind: "at-most-one", options: ["disable", "clear-lexicons"] },
+          { kind: "at-most-one", options: ["disable", "instructions-note"] },
+          { kind: "at-most-one", options: ["disable", "clear-instructions-note"] },
+          { kind: "at-most-one", options: ["disable", "expose-skill-root"] },
+        ],
+        async run(input, ctx) {
+          const target = requireTarget(input.options, ctx, "bind");
+
+          if (input.options.disable) {
+            const { binding, affectedLibraryIds } = await deps.store.disableBinding(target);
+            for (const libId of affectedLibraryIds) {
+              await deps.pool.invalidateLibrary(libId);
+            }
+            return reply(
+              input.options.json,
+              { target, binding },
+              `Disabled skill-crib bindings for ${target.kind}:${target.id}. Changes apply on next session start/resume.`,
+            );
+          }
+
+          if (input.options.library === undefined) {
+            throw new PluginCliError("Missing required option --library <id>.", {
+              code: "missing_required",
+              hint: "Run `bb skill-crib library list` to see available library ids, or pass --disable.",
+            });
+          }
+
+          let entry: LibraryBindingEntry;
+          try {
+            const raw: Record<string, unknown> = {
+              library: libraryIdSchema.parse(input.options.library),
+            };
+            if (input.options["clear-scopes"]) {
+              raw.scopes = null;
+            } else if (input.options.scope.length > 0) {
+              raw.scopes = scopesArraySchema.parse(input.options.scope);
+            }
+            if (input.options["clear-aliases"]) {
+              raw.aliases = null;
+            } else if (input.options.aliases !== undefined) {
+              raw.aliases = input.options.aliases;
+            }
+            if (input.options["clear-lexicons"]) {
+              raw.lexicons = null;
+            } else if (input.options.lexicon.length > 0) {
+              raw.lexicons = lexiconsArraySchema.parse(input.options.lexicon);
+            }
+            if (input.options["clear-instructions-note"]) {
+              raw.instructionsNote = null;
+            } else if (input.options["instructions-note"] !== undefined) {
+              raw.instructionsNote = instructionsNoteSchema.parse(
+                input.options["instructions-note"],
+              );
+            }
+            if (input.options["expose-skill-root"]) {
+              raw.exposeSkillRoot = true;
+            }
+            entry = libraryBindingEntrySchema.parse(raw);
+          } catch (error) {
+            wrapValidationError(error);
+          }
+
+          let result;
+          try {
+            result = await deps.store.bindLibrary(target, entry, {
+              append: input.options.append,
+            });
+          } catch (error) {
+            throw new PluginCliError(
+              error instanceof Error ? error.message : String(error),
+              {
+                code: "library_not_found",
+                hint: "Run `bb skill-crib library list` to see registered libraries.",
+              },
+            );
+          }
+
+          for (const libId of result.affectedLibraryIds) {
+            await deps.pool.invalidateLibrary(libId);
+          }
+
+          const summary = result.binding.entries.map(formatEntrySummary).join(" | ");
+          return reply(
+            input.options.json,
+            { target, binding: result.binding },
+            `Bound ${target.kind}:${target.id} -> ${summary}.\nChanges take effect when the provider session next starts or resumes.`,
+          );
+        },
+      }),
+
+      unbind: cliCommand({
+        summary: "Remove a project or thread binding (or detach one library from a multi-library binding)",
+        options: {
+          project: {
+            type: "string",
+            aliases: ["project-id"],
+            description: "Target BB projectId",
+          },
+          thread: {
+            type: "string",
+            aliases: ["thread-id"],
+            description: "Target BB threadId",
+          },
+          library: {
+            type: "string",
+            aliases: ["lib"],
+            description: "Optional single library id to detach from the target binding",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        constraints: [{ kind: "at-most-one", options: ["project", "thread"] }],
+        async run(input, ctx) {
+          const target = requireTarget(input.options, ctx, "unbind");
+          const result = await deps.store.unbind(target, input.options.library);
+          if (!result.removed) {
+            throw new PluginCliError(
+              input.options.library
+                ? `No binding for library ${JSON.stringify(input.options.library)} on ${target.kind}:${target.id}.`
+                : `No binding configured for ${target.kind}:${target.id}.`,
+              { code: "binding_not_found" },
+            );
+          }
+          for (const libId of result.affectedLibraryIds) {
+            await deps.pool.invalidateLibrary(libId);
+          }
+          return reply(
+            input.options.json,
+            { target, removed: true, remaining: result.remaining },
+            result.remaining
+              ? `Detached ${input.options.library} from ${target.kind}:${target.id}; remaining: ${result.remaining.entries.map((e) => e.library).join(", ")}.`
+              : `Unbound ${target.kind}:${target.id}.`,
+          );
+        },
+      }),
+
+      resolve: cliCommand({
+        summary: "Inspect the effective tools, scopes, expose_skill_root gate, and instructions for a project/thread",
+        options: {
+          project: {
+            type: "string",
+            aliases: ["project-id"],
+            description: "ProjectId to inspect (defaults to current BB_PROJECT_ID)",
+          },
+          thread: {
+            type: "string",
+            aliases: ["thread-id"],
+            description: "ThreadId to inspect (defaults to current BB_THREAD_ID)",
+          },
+          host: {
+            type: "string",
+            aliases: ["host-id"],
+            description: "Simulated or explicit calling thread hostId for expose_skill_root check",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input, ctx) {
+          const hasExplicitProject = input.options.project !== undefined;
+          const hasExplicitThread = input.options.thread !== undefined;
+
+          let projectId: string | null;
+          let threadId: string | null;
+          if (!hasExplicitProject && !hasExplicitThread) {
+            projectId = ctx.projectId ?? null;
+            threadId = ctx.threadId ?? null;
+          } else {
+            projectId = input.options.project ?? null;
+            threadId = input.options.thread ?? null;
+          }
+
+          if (!projectId && !threadId) {
+            throw new PluginCliError(
+              "No projectId or threadId provided and no active BB thread context found.",
+              {
+                code: "missing_required",
+                hint: "Pass --project <project-id> and/or --thread <thread-id>.",
+              },
+            );
+          }
+
+          const threadInfo = threadId ? await deps.getThreadInfo(threadId, ctx.signal) : null;
+          if (!projectId && threadInfo?.projectId) {
+            projectId = threadInfo.projectId;
+          }
+
+          const resolved = deps.store.resolveBinding({ threadId, projectId });
+          const primaryHostId = await deps.getPrimaryHostId();
+          const threadHostId = input.options.host ?? threadInfo?.hostId ?? null;
+
+          const activeEntries = resolved && !resolved.disabled ? resolved.entries : [];
+          const boundIds = activeEntries.map((e) => e.library.id);
+          const tools =
+            boundIds.length === 0
+              ? []
+              : SKILL_CRIB_TOOL_NAMES.map((name) => ({
+                  name,
+                  parameters: buildAdvertisedToolParameters(name, boundIds),
+                }));
+          const skills = boundIds.length === 0 ? [] : ["skill-crib"];
+          const instructions = buildDynamicInstructions(resolved);
+
+          const entriesView = activeEntries.map((entry) => {
+            const libraryHostId = entry.library.hostId ?? primaryHostId;
+            return {
+              libraryId: entry.library.id,
+              path: entry.library.path,
+              scopes: entry.scopes,
+              aliases: entry.aliases,
+              lexicons: entry.lexicons,
+              instructionsNote: entry.instructionsNote,
+              exposeSkillRootRequested: entry.exposeSkillRootRequested,
+              effectiveExposeSkillRoot: resolveEffectiveExposeSkillRoot({
+                requested: entry.exposeSkillRootRequested,
+                threadHostId,
+                libraryHostId,
+              }),
+              libraryHostId,
+              threadHostId,
+            };
+          });
+
+          const payload = {
+            projectId,
+            threadId,
+            bound: activeEntries.length > 0,
+            source: resolved?.source ?? null,
+            disabled: resolved?.disabled ?? false,
+            missingLibraryIds: resolved?.missingLibraryIds ?? [],
+            tools: tools.map((t) => t.name),
+            toolSchemas: tools,
+            skills,
+            instructions,
+            entries: entriesView,
+          };
+
+          const lines: string[] = [
+            `Target: project=${projectId ?? "(none)"} thread=${threadId ?? "(none)"}`,
+            `State: ${
+              resolved?.disabled
+                ? `disabled (${resolved.source}:${resolved.targetId})`
+                : activeEntries.length > 0
+                  ? `bound via ${resolved!.source}:${resolved!.targetId} (${boundIds.join(", ")})`
+                  : "unbound (tools: [], skills: [], instructions: null)"
+            }`,
+          ];
+          for (const e of entriesView) {
+            lines.push(
+              `  - ${e.libraryId}: ${e.path}` +
+                (e.scopes ? ` scopes=[${e.scopes.join(", ")}]` : " scopes=<all>") +
+                ` expose_skill_root=${e.effectiveExposeSkillRoot ? "on" : "off"}` +
+                (e.exposeSkillRootRequested && !e.effectiveExposeSkillRoot
+                  ? " (requested, gated off by host mismatch/unknown)"
+                  : ""),
+            );
+          }
+          if (instructions) {
+            lines.push(`Instructions (${instructions.length} chars): ${instructions}`);
+          }
+
+          return reply(input.options.json, payload, lines.join("\n"));
+        },
+      }),
+
+      index: cliCommand({
+        summary: "Rebuild the search index for a registered library via `skill-crib index`",
+        positionals: [{ name: "library", description: "Registered library id", required: true }],
+        options: {
+          "allow-unavailable": {
+            type: "boolean",
+            description: "Build index even if some skills cannot be parsed",
+          },
+          aliases: {
+            type: "string",
+            description: "Override aliases.json path (defaults to library defaultAliases if set)",
+          },
+          lexicon: {
+            type: "string",
+            repeatable: true,
+            split: ",",
+            aliases: ["lexicons"],
+            description: "Override language pack selections (defaults to library defaultLexicons)",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input, ctx) {
+          const lib = deps.store.getLibrary(input.positionals.library);
+          if (!lib) {
+            throw new PluginCliError(`Unknown library ${JSON.stringify(input.positionals.library)}.`, {
+              code: "library_not_found",
+              hint: "Run `bb skill-crib library list` to see registered libraries.",
+            });
+          }
+
+          let aliases: string | null = lib.defaultAliases ?? null;
+          let lexicons: string[] = lib.defaultLexicons ?? [];
+          try {
+            if (input.options.aliases !== undefined) {
+              aliases = absolutePathSchema.parse(input.options.aliases);
+            }
+            if (input.options.lexicon.length > 0) {
+              lexicons = lexiconsArraySchema.parse(input.options.lexicon);
+            }
+          } catch (error) {
+            wrapValidationError(error);
+          }
+
+          const args = ["index", `--library=${lib.path}`];
+          if (input.options["allow-unavailable"]) args.push("--allow-unavailable");
+          if (aliases) args.push(`--aliases=${aliases}`);
+          for (const lex of lexicons) args.push(`--lexicon=${lex}`);
+
+          const invocation = buildSkillCribInvocation(deps.getSettings(), args);
+          const res = await execCommand(invocation, { signal: ctx.signal, timeoutMs: 120_000 });
+          return formatOneShotResult("index", res, input.options.json);
+        },
+      }),
+
+      doctor: cliCommand({
+        summary: "Inspect library and state health via `skill-crib doctor`",
+        positionals: [
+          {
+            name: "library",
+            description: "Optional registered library id (omit for global doctor check)",
+            required: false,
+          },
+        ],
+        options: {
+          aliases: {
+            type: "string",
+            description: "Override aliases.json path (requires a library argument)",
+          },
+          lexicon: {
+            type: "string",
+            repeatable: true,
+            split: ",",
+            aliases: ["lexicons"],
+            description: "Language pack selections to check",
+          },
+          prune: {
+            type: "boolean",
+            description: "Remove eligible residue under skill-crib state root",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input, ctx) {
+          const args = ["doctor"];
+          const libId = input.positionals.library;
+          let lib: LibraryConfig | null = null;
+          if (libId) {
+            lib = deps.store.getLibrary(libId);
+            if (!lib) {
+              throw new PluginCliError(`Unknown library ${JSON.stringify(libId)}.`, {
+                code: "library_not_found",
+                hint: "Run `bb skill-crib library list` to see registered libraries.",
+              });
+            }
+            args.push(`--library=${lib.path}`);
+          } else if (input.options.aliases !== undefined) {
+            throw new PluginCliError("--aliases requires a library argument.", {
+              code: "invalid_value",
+            });
+          }
+
+          let aliases: string | null = lib?.defaultAliases ?? null;
+          let lexicons: string[] = lib?.defaultLexicons ?? [];
+          try {
+            if (input.options.aliases !== undefined) {
+              aliases = absolutePathSchema.parse(input.options.aliases);
+            }
+            if (input.options.lexicon.length > 0) {
+              lexicons = lexiconsArraySchema.parse(input.options.lexicon);
+            }
+          } catch (error) {
+            wrapValidationError(error);
+          }
+
+          if (input.options.prune) args.push("--prune");
+          if (aliases && lib) args.push(`--aliases=${aliases}`);
+          for (const lex of lexicons) args.push(`--lexicon=${lex}`);
+
+          const invocation = buildSkillCribInvocation(deps.getSettings(), args);
+          const res = await execCommand(invocation, { signal: ctx.signal, timeoutMs: 60_000 });
+          return formatOneShotResult("doctor", res, input.options.json);
+        },
+      }),
+
+      check: cliCommand({
+        summary: "Check upstream source drift for a registered library via `skill-crib check`",
+        positionals: [{ name: "library", description: "Registered library id", required: true }],
+        options: {
+          sources: {
+            type: "string",
+            description: "Path to sources.json (defaults to the library's configured sourcesPath)",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input, ctx) {
+          const lib = deps.store.getLibrary(input.positionals.library);
+          if (!lib) {
+            throw new PluginCliError(`Unknown library ${JSON.stringify(input.positionals.library)}.`, {
+              code: "library_not_found",
+              hint: "Run `bb skill-crib library list` to see registered libraries.",
+            });
+          }
+
+          let sources: string | null = lib.sourcesPath ?? null;
+          try {
+            if (input.options.sources !== undefined) {
+              sources = absolutePathSchema.parse(input.options.sources);
+            }
+          } catch (error) {
+            wrapValidationError(error);
+          }
+
+          if (!sources) {
+            throw new PluginCliError(
+              `No sources.json configured for library ${JSON.stringify(lib.id)}.`,
+              {
+                code: "missing_required",
+                hint: `Pass --sources <file> or set it with \`bb skill-crib library add ${lib.id} --sources <file>\`.`,
+              },
+            );
+          }
+
+          const args = ["check", `--library=${lib.path}`, `--sources=${sources}`];
+          const invocation = buildSkillCribInvocation(deps.getSettings(), args);
+          const res = await execCommand(invocation, { signal: ctx.signal, timeoutMs: 120_000 });
+          return formatOneShotResult("check", res, input.options.json);
+        },
+      }),
+
+      status: cliCommand({
+        summary: "Show plugin settings, binding counts, and active pooled workers",
+        options: {
+          ping: {
+            type: "boolean",
+            description: "Send JSON-RPC ping to every active pooled worker to verify liveness",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input, ctx) {
+          const settings = deps.getSettings();
+          const primaryHostId = await deps.getPrimaryHostId();
+          const libraries = deps.store.listLibraries();
+          const projectBindings = deps.store.listProjectBindings();
+          const threadBindings = deps.store.listThreadBindings();
+          const workers = deps.pool.listStats();
+          const pings = input.options.ping ? await deps.pool.pingAll(ctx.signal) : null;
+          const pingByKey = new Map((pings ?? []).map((p) => [p.profileKey, p]));
+
+          const payload = {
+            settings,
+            primaryHostId,
+            counts: {
+              libraries: libraries.length,
+              projectBindings: projectBindings.length,
+              threadBindings: threadBindings.length,
+              activeWorkers: workers.length,
+            },
+            workers: workers.map((w) => ({
+              ...w,
+              ...(pings ? { ping: pingByKey.get(w.profileKey) ?? null } : {}),
+            })),
+          };
+
+          const lines = [
+            `Runner: ${settings.command}${settings.packageSpec ? ` (${settings.packageSpec})` : ""}`,
+            `Primary host: ${primaryHostId ?? "(unknown)"}`,
+            `Libraries: ${libraries.length} | Project bindings: ${projectBindings.length} | Thread bindings: ${threadBindings.length}`,
+            `Active workers: ${workers.length} / ${settings.maxWorkers}`,
+          ];
+          for (const w of workers) {
+            const p = pingByKey.get(w.profileKey);
+            const pingSuffix = p
+              ? p.ok
+                ? ` ping=${p.latencyMs}ms`
+                : ` ping=FAIL(${p.error})`
+              : "";
+            const ver = w.serverInfo ? `${w.serverInfo.name}@${w.serverInfo.version}` : "starting";
+            lines.push(
+              `  - [${w.state}] ${w.libraryId} pid=${w.pid ?? "?"} ${ver} calls=${w.requestCount} queued=${w.queued}${pingSuffix}`,
+            );
+          }
+
+          return reply(input.options.json, payload, lines.join("\n"));
+        },
+      }),
+
+      restart: cliCommand({
+        summary: "Gracefully stop and reset active pooled skill-crib serve workers",
+        positionals: [
+          {
+            name: "library",
+            description: "Optional library id to restart only that library's workers",
+            required: false,
+          },
+        ],
+        options: {
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input) {
+          const libId = input.positionals.library;
+          const closed = libId
+            ? await deps.pool.invalidateLibrary(libId)
+            : await deps.pool.invalidateAll();
+          return reply(
+            input.options.json,
+            { scope: libId ?? "all", closedWorkers: closed },
+            libId
+              ? `Restarted ${closed} active worker(s) for library ${libId}.`
+              : `Restarted ${closed} active worker(s).`,
+          );
+        },
+      }),
+    },
+  });
+}
