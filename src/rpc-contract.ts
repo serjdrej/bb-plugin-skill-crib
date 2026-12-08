@@ -67,6 +67,9 @@ export const workerStatsDtoSchema = z.object({
 });
 export type WorkerStatsDto = z.infer<typeof workerStatsDtoSchema>;
 
+export const skillRootModeSchema = z.enum(["local", "mirrored", "off"]);
+export type SkillRootModeDto = z.infer<typeof skillRootModeSchema>;
+
 export const resolvedEntryDtoSchema = z.object({
   libraryId: z.string(),
   path: z.string(),
@@ -76,10 +79,42 @@ export const resolvedEntryDtoSchema = z.object({
   instructionsNote: z.string().nullable(),
   exposeSkillRootRequested: z.boolean(),
   effectiveExposeSkillRoot: z.boolean(),
+  skillRootMode: skillRootModeSchema,
   libraryHostId: z.string().nullable(),
   threadHostId: z.string().nullable(),
 });
 export type ResolvedEntryDto = z.infer<typeof resolvedEntryDtoSchema>;
+
+export const remoteHostSummaryDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  status: z.string(),
+});
+export type RemoteHostSummaryDto = z.infer<typeof remoteHostSummaryDtoSchema>;
+
+export const mirrorEntryDtoSchema = z.object({
+  skillKey: z.string(),
+  libraryId: z.string(),
+  skillId: z.string(),
+  digest: z.string(),
+  revision: z.string(),
+  path: z.string(),
+  fileCount: z.number().int(),
+  totalBytes: z.number().int(),
+  createdAt: z.number(),
+  lastUsedAt: z.number(),
+});
+export type MirrorEntryDto = z.infer<typeof mirrorEntryDtoSchema>;
+
+export const hostMirrorStatusDtoSchema = z.object({
+  hostId: z.string(),
+  platform: z.string(),
+  rootDir: z.string(),
+  totalRevisions: z.number().int(),
+  totalBytes: z.number().int(),
+  entries: z.array(mirrorEntryDtoSchema),
+});
+export type HostMirrorStatusDto = z.infer<typeof hostMirrorStatusDtoSchema>;
 
 export const oneShotDtoSchema = z.object({
   command: z.enum(["index", "doctor", "check"]),
@@ -202,7 +237,11 @@ export const skillCribRpc = defineRpcContract({
         driftCheckIntervalHours: z.number().int(),
         driftCheckNotify: z.boolean(),
         driftCheckTimeoutMs: z.number().int(),
+        remoteMirrorEnabled: z.boolean(),
+        remoteMirrorMaxMb: z.number().int(),
+        remoteMirrorTimeoutMs: z.number().int(),
       }),
+      remoteHosts: z.array(remoteHostSummaryDtoSchema),
       libraries: z.array(libraryDtoSchema),
       projectBindings: z.array(
         z.object({
@@ -517,6 +556,28 @@ export const skillCribRpc = defineRpcContract({
     output: z.object({
       scope: z.string(),
       closedWorkers: z.number().int(),
+    }),
+  },
+
+  mirror_status: {
+    experimental_description: "Inspect materialized skill mirrors on one connected remote host.",
+    input: z.object({
+      hostId: z.string().min(1),
+    }),
+    output: hostMirrorStatusDtoSchema,
+  },
+
+  mirror_clear: {
+    experimental_description: "Clear materialized skill mirrors on one connected remote host.",
+    input: z.object({
+      hostId: z.string().min(1),
+      libraryId: z.string().min(1).nullable().optional(),
+    }),
+    output: z.object({
+      hostId: z.string(),
+      removedRevisions: z.number().int(),
+      skippedBusy: z.number().int(),
+      freedBytes: z.number().int(),
     }),
   },
 });

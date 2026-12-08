@@ -34,11 +34,13 @@ Library paths live on the BB server host where `skill-crib serve` workers execut
 - `bb skill-crib doctor [<library-id>] [--aliases <file>] [--lexicon <tag-or-path>]... [--prune] [--json]` — run smart structured health checks via `skill-crib doctor --json` (aggregates state root + per-library checks when `<library-id>` is omitted).
 - `bb skill-crib check <library-id> [--sources <file>] [--json]` — check upstream source drift via `skill-crib check --json` (exit 0 = up-to-date, exit 3 = drift) and update stored drift snapshot.
 - `bb skill-crib drift [<library-id>] [--check] [--json]` — inspect cached drift snapshots or trigger immediate checks for libraries with `sourcesPath`.
+- `bb skill-crib mirror status [<host-id>] [--json]` — inspect materialized remote `skill_root` mirror revisions on connected remote BB hosts.
+- `bb skill-crib mirror clear [<host-id>] [--library <id>] [--json]` — clear materialized remote `skill_root` mirror revisions on connected remote BB hosts.
 - `bb skill-crib status [--ping] [--json]` — inspect settings and active pooled workers.
 - `bb skill-crib restart [<library-id>]` — gracefully restart pooled workers.
 
 ## Operating constraints
 
 - Never edit a skill library through `skill-crib` tools; the tool surface is strictly read-only.
-- `--expose-skill-root` is opt-in and only active when the thread's execution host matches the library's host.
+- `--expose-skill-root` is opt-in: same-host sessions receive the local directory directly (`local`), while remote execution hosts lazily mirror the skill's servable directory via `bb.host` when `remoteMirrorEnabled` is `true` (`mirrored`), degrading fail-closed to no `skill_root` if mirroring is disabled or fails.
 - Precedence: thread binding > project binding > global default (`--all` when enabled) > unbound (`tools: []`). Use `bb skill-crib bind --project <id> --disable` or `--thread <id> --disable` to opt a target out.

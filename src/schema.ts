@@ -265,7 +265,7 @@ export const libraryBindingEntrySchema = z
     lexicons: lexiconsArraySchema.nullable().optional(),
     /** Explicit note, `null` to clear library defaultInstructionsNote, or `undefined` to inherit. */
     instructionsNote: instructionsNoteSchema.nullable().optional(),
-    /** Opt-in to pass `--expose-skill-root`, still gated fail-closed by `threadHostId === libraryHostId`. */
+    /** Opt-in to expose skill_root directly on same host or lazily mirrored onto remote hosts via bb.host. */
     exposeSkillRoot: z.boolean().optional(),
   })
   .strict();
@@ -318,6 +318,9 @@ export interface PluginRuntimeSettings {
   driftCheckIntervalHours: number;
   driftCheckNotify: boolean;
   driftCheckTimeoutMs: number;
+  remoteMirrorEnabled: boolean;
+  remoteMirrorMaxMb: number;
+  remoteMirrorTimeoutMs: number;
 }
 
 export const DEFAULT_RUNTIME_SETTINGS: PluginRuntimeSettings = {
@@ -332,6 +335,9 @@ export const DEFAULT_RUNTIME_SETTINGS: PluginRuntimeSettings = {
   driftCheckIntervalHours: 24,
   driftCheckNotify: true,
   driftCheckTimeoutMs: 180_000,
+  remoteMirrorEnabled: true,
+  remoteMirrorMaxMb: 16,
+  remoteMirrorTimeoutMs: 30_000,
 };
 
 // ---------------------------------------------------------------------------

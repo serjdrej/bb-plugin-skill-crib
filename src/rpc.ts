@@ -13,6 +13,7 @@ import {
   type SkillMentionController,
   type ThreadProjectLookupResult,
 } from "./mentions.js";
+import type { RemoteSkillMirror } from "./mirror.js";
 import { CircuitOpenError, type WorkerPool, type WorkerProfile } from "./pool.js";
 import {
   RPC_TAG_STATE,
@@ -51,7 +52,7 @@ import {
   LibraryNotFoundError,
   getAliasesOverrideWarning,
   mergeLibraryEntry,
-  resolveEffectiveExposeSkillRoot,
+  resolveSkillRootMode,
   type BindingTarget,
   type ConfigStore,
   type ResolvedLibraryEntry,
@@ -78,9 +79,13 @@ export interface RpcDependencies {
   pool: WorkerPool;
   catalog: SkillCatalogCache;
   drift: DriftMonitor;
+  mirror: RemoteSkillMirror;
   mentions: SkillMentionController;
   getSettings: () => PluginRuntimeSettings;
   getPrimaryHostId: () => Promise<string | null>;
+  listRemoteHosts: (
+    signal?: AbortSignal,
+  ) => Promise<Array<{ id: string; name: string; status: string }>>;
   getThreadInfo: (
     threadId: string,
     signal?: AbortSignal,
@@ -301,9 +306,12 @@ export function createSkillCribRpcHandlers(
   }
 
   return {
-    async overview() {
+    async overview(_input, ctx) {
       const settings = deps.getSettings();
-      const primaryHostId = await deps.getPrimaryHostId();
+      const [primaryHostId, remoteHosts] = await Promise.all([
+        deps.getPrimaryHostId(),
+        deps.listRemoteHosts(ctx.experimental_signal),
+      ]);
       const libraries = deps.store.listLibraries().map((lib) => toLibraryDto(deps.store, lib));
       const projectBindings = deps.store.listProjectBindings().map((item) => ({
         projectId: item.projectId,
@@ -330,7 +338,11 @@ export function createSkillCribRpcHandlers(
           driftCheckIntervalHours: settings.driftCheckIntervalHours,
           driftCheckNotify: settings.driftCheckNotify,
           driftCheckTimeoutMs: settings.driftCheckTimeoutMs,
+          remoteMirrorEnabled: settings.remoteMirrorEnabled,
+          remoteMirrorMaxMb: settings.remoteMirrorMaxMb,
+          remoteMirrorTimeoutMs: settings.remoteMirrorTimeoutMs,
         },
+        remoteHosts,
         libraries,
         projectBindings,
         threadBindings,
@@ -751,8 +763,16 @@ export function createSkillCribRpcHandlers(
       const skills = bound ? ["skill-crib"] : [];
       const instructions = buildDynamicInstructions(resolved);
 
+      const settings = deps.getSettings();
       const entries = activeEntries.map((entry) => {
         const libraryHostId = entry.library.hostId ?? primaryHostId;
+        const skillRootMode = resolveSkillRootMode({
+          requested: entry.exposeSkillRootRequested,
+          threadHostId,
+          libraryHostId,
+          primaryHostId,
+          remoteMirrorEnabled: settings.remoteMirrorEnabled,
+        });
         return {
           libraryId: entry.library.id,
           path: entry.library.path,
@@ -761,11 +781,8 @@ export function createSkillCribRpcHandlers(
           lexicons: [...entry.lexicons],
           instructionsNote: entry.instructionsNote ?? null,
           exposeSkillRootRequested: entry.exposeSkillRootRequested,
-          effectiveExposeSkillRoot: resolveEffectiveExposeSkillRoot({
-            requested: entry.exposeSkillRootRequested,
-            threadHostId,
-            libraryHostId,
-          }),
+          effectiveExposeSkillRoot: skillRootMode !== "off",
+          skillRootMode,
           libraryHostId,
           threadHostId,
         };
@@ -1173,6 +1190,67 @@ export function createSkillCribRpcHandlers(
         scope: libId ?? "all",
         closedWorkers,
       };
+    },
+
+    async mirror_status(input, ctx) {
+      const hostId = input.hostId.trim();
+      if (!hostId) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: "hostId cannot be blank.",
+        });
+      }
+      const primaryHostId = await deps.getPrimaryHostId();
+      if (primaryHostId && hostId === primaryHostId) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: "Mirroring applies only to remote hosts, not the primary BB server host.",
+        });
+      }
+      try {
+        return await deps.mirror.getHostStatus(hostId, ctx.experimental_signal);
+      } catch (error) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: `Failed to inspect remote mirrors on host ${hostId}: ${stripAbsolutePaths(error instanceof Error ? error.message : String(error))}`,
+        });
+      }
+    },
+
+    async mirror_clear(input, ctx) {
+      const hostId = input.hostId.trim();
+      if (!hostId) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: "hostId cannot be blank.",
+        });
+      }
+      const primaryHostId = await deps.getPrimaryHostId();
+      if (primaryHostId && hostId === primaryHostId) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: "Mirroring applies only to remote hosts, not the primary BB server host.",
+        });
+      }
+      let libraryId: string | null = null;
+      if (input.libraryId) {
+        try {
+          libraryId = libraryIdSchema.parse(input.libraryId.trim());
+        } catch (error) {
+          throwInvalidRefusal(error);
+        }
+      }
+      try {
+        return await deps.mirror.clearHostMirrors(hostId, {
+          libraryId,
+          signal: ctx.experimental_signal,
+        });
+      } catch (error) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: `Failed to clear remote mirrors on host ${hostId}: ${stripAbsolutePaths(error instanceof Error ? error.message : String(error))}`,
+        });
+      }
     },
   };
 }

@@ -7,8 +7,13 @@ import {
   useBbNavigate,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { skillCribRpc, type WorkerStatsDto } from "../src/rpc-contract.js";
-import { Badge, EmptyCard } from "./primitives.js";
+import {
+  skillCribRpc,
+  type HostMirrorStatusDto,
+  type RemoteHostSummaryDto,
+  type WorkerStatsDto,
+} from "../src/rpc-contract.js";
+import { Badge, EmptyCard, formatBytes } from "./primitives.js";
 
 interface PingOutcome {
   ok: boolean;
@@ -18,12 +23,14 @@ interface PingOutcome {
 
 export function WorkersTab({
   workers,
+  remoteHosts,
   primaryHostId,
   settings,
   onRefresh,
   isFetching,
 }: {
   workers: readonly WorkerStatsDto[];
+  remoteHosts: readonly RemoteHostSummaryDto[];
   primaryHostId: string | null;
   settings: {
     command: string;
@@ -37,6 +44,9 @@ export function WorkersTab({
     driftCheckIntervalHours: number;
     driftCheckNotify: boolean;
     driftCheckTimeoutMs: number;
+    remoteMirrorEnabled: boolean;
+    remoteMirrorMaxMb: number;
+    remoteMirrorTimeoutMs: number;
   };
   onRefresh: () => void;
   isFetching: boolean;
@@ -51,6 +61,53 @@ export function WorkersTab({
   const [pinging, setPinging] = useState(false);
   const [pings, setPings] = useState<Record<string, PingOutcome>>({});
   const [expandedStderr, setExpandedStderr] = useState<Record<string, boolean>>({});
+  const [mirrorLoading, setMirrorLoading] = useState<Record<string, boolean>>({});
+  const [mirrorClearing, setMirrorClearing] = useState<Record<string, boolean>>({});
+  const [mirrorStatusByHost, setMirrorStatusByHost] = useState<Record<string, HostMirrorStatusDto>>(
+    {},
+  );
+
+  async function handleInspectHostMirror(hostId: string) {
+    setMirrorLoading((prev) => ({ ...prev, [hostId]: true }));
+    try {
+      const status = await rpc.call("mirror_status", { hostId });
+      setMirrorStatusByHost((prev) => ({ ...prev, [hostId]: status }));
+    } catch (error) {
+      experimental_showErrorToast({
+        error,
+        fallbackMessage: `Failed to inspect mirrors on host ${hostId}`,
+      });
+    } finally {
+      setMirrorLoading((prev) => ({ ...prev, [hostId]: false }));
+    }
+  }
+
+  async function handleClearHostMirror(hostId: string) {
+    setMirrorClearing((prev) => ({ ...prev, [hostId]: true }));
+    try {
+      const res = await rpc.call("mirror_clear", { hostId });
+      toast.success(
+        `Cleared ${res.removedRevisions} revision(s) (${formatBytes(res.freedBytes)})` +
+          (res.skippedBusy > 0 ? `, ${res.skippedBusy} busy skipped` : ""),
+      );
+      try {
+        const updated = await rpc.call("mirror_status", { hostId });
+        setMirrorStatusByHost((prev) => ({ ...prev, [hostId]: updated }));
+      } catch (refreshError) {
+        experimental_showErrorToast({
+          error: refreshError,
+          fallbackMessage: `Cleared mirrors, but failed to refresh status for host ${hostId}`,
+        });
+      }
+    } catch (error) {
+      experimental_showErrorToast({
+        error,
+        fallbackMessage: `Failed to clear mirrors on host ${hostId}`,
+      });
+    } finally {
+      setMirrorClearing((prev) => ({ ...prev, [hostId]: false }));
+    }
+  }
 
   async function handlePingAll() {
     setPinging(true);
@@ -143,6 +200,12 @@ export function WorkersTab({
             {settings.driftCheckEnabled
               ? `enabled · every ${settings.driftCheckIntervalHours}h · push ${settings.driftCheckNotify ? "on" : "off"} · timeout ${Math.round(settings.driftCheckTimeoutMs / 1000)}s`
               : `disabled (manual checks only · timeout ${Math.round(settings.driftCheckTimeoutMs / 1000)}s)`}
+          </span>
+          <span className="sc-kv-label">Remote skill mirror</span>
+          <span>
+            {settings.remoteMirrorEnabled
+              ? `enabled · max ${settings.remoteMirrorMaxMb} MiB · timeout ${Math.round(settings.remoteMirrorTimeoutMs / 1000)}s`
+              : "disabled (skill_root only exposed on same host)"}
           </span>
           {settings.stateHome ? (
             <>
@@ -291,6 +354,105 @@ export function WorkersTab({
                   <pre className="sc-pre">{w.recentStderr.join("\n")}</pre>
                 </div>
               ))}
+          </div>
+        )}
+      </div>
+
+      {/* Remote skill mirrors (lazy per-host inspection, never wakes idle remote daemons on load) */}
+      <div className="sc-card">
+        <div className="sc-card-head">
+          <div className="sc-stack" style={{ gap: 2 }}>
+            <div className="sc-row">
+              <h3 className="sc-card-title">Remote skill mirrors</h3>
+              <Badge tone={settings.remoteMirrorEnabled ? "ok" : "neutral"}>
+                {settings.remoteMirrorEnabled ? "enabled" : "disabled"}
+              </Badge>
+            </div>
+            <span className="sc-subtle">
+              Opt-in skill directories with expose_skill_root are mirrored lazily onto remote BB
+              hosts on read_skill and stored as immutable content-addressed revisions.
+            </span>
+          </div>
+        </div>
+
+        {remoteHosts.length === 0 ? (
+          <EmptyCard
+            icon="Layers"
+            title="No remote hosts enrolled"
+            description="Single-machine setups run scripts directly from the local skill directory with zero mirror overhead."
+          />
+        ) : (
+          <div className="sc-stack" style={{ gap: 10 }}>
+            {remoteHosts.map((host) => {
+              const status = mirrorStatusByHost[host.id];
+              const isConnected = host.status === "connected";
+              return (
+                <div key={host.id} className="sc-stack" style={{ gap: 6 }}>
+                  <div className="sc-card-head">
+                    <div className="sc-row">
+                      <strong>{host.name}</strong>
+                      <span className="sc-mono sc-xs">{host.id}</span>
+                      <Badge tone={isConnected ? "ok" : "warn"}>{host.status}</Badge>
+                      {status ? (
+                        <Badge tone="neutral">
+                          {status.platform} · {status.totalRevisions} rev ·{" "}
+                          {formatBytes(status.totalBytes)}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <div className="sc-bar-group">
+                      <button
+                        type="button"
+                        className="sc-btn sc-btn-sm"
+                        disabled={
+                          !isConnected ||
+                          Boolean(mirrorLoading[host.id]) ||
+                          Boolean(mirrorClearing[host.id])
+                        }
+                        onClick={() => void handleInspectHostMirror(host.id)}
+                      >
+                        {mirrorLoading[host.id] ? "Inspecting…" : "Inspect"}
+                      </button>
+                      <button
+                        type="button"
+                        className="sc-btn sc-btn-sm sc-btn-danger"
+                        disabled={
+                          !isConnected ||
+                          Boolean(mirrorLoading[host.id]) ||
+                          Boolean(mirrorClearing[host.id])
+                        }
+                        onClick={() => void handleClearHostMirror(host.id)}
+                      >
+                        {mirrorClearing[host.id] ? "Clearing…" : "Clear"}
+                      </button>
+                    </div>
+                  </div>
+                  {status ? (
+                    status.entries.length === 0 ? (
+                      <span className="sc-xs">No mirrored skills cached on this host.</span>
+                    ) : (
+                      <div className="sc-stack" style={{ gap: 4 }}>
+                        {status.entries.map((entry) => (
+                          <div
+                            key={`${entry.skillKey}:${entry.revision}`}
+                            className="sc-row"
+                            style={{ gap: 8 }}
+                          >
+                            <span className="sc-mono sc-xs">
+                              {entry.libraryId}/{entry.skillId}
+                            </span>
+                            <Badge tone="neutral">{entry.revision}</Badge>
+                            <span className="sc-xs">
+                              {entry.fileCount} files · {formatBytes(entry.totalBytes)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

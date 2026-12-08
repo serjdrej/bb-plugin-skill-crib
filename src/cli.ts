@@ -11,6 +11,7 @@ import { ZodError } from "zod";
 import type { DriftMonitor, DriftSnapshot } from "./drift.js";
 import { runSmartDoctor, type SmartDoctorReport } from "./health.js";
 import { buildDynamicInstructions } from "./instructions.js";
+import type { RemoteSkillMirror } from "./mirror.js";
 import type { WorkerPool } from "./pool.js";
 import { RPC_TAG_STATE, RPC_TAG_WORKERS } from "./rpc-contract.js";
 import type { StateMutationEvent } from "./rpc.js";
@@ -36,7 +37,7 @@ import {
 } from "./schema.js";
 import {
   getAliasesOverrideWarning,
-  resolveEffectiveExposeSkillRoot,
+  resolveSkillRootMode,
   type BindingTarget,
   type ConfigStore,
 } from "./store.js";
@@ -45,8 +46,12 @@ export interface CliDependencies {
   store: ConfigStore;
   pool: WorkerPool;
   drift: DriftMonitor;
+  mirror: RemoteSkillMirror;
   getSettings: () => PluginRuntimeSettings;
   getPrimaryHostId: () => Promise<string | null>;
+  listRemoteHosts: (
+    signal?: AbortSignal,
+  ) => Promise<Array<{ id: string; name: string; status: string }>>;
   getThreadInfo: (
     threadId: string,
     signal?: AbortSignal,
@@ -956,8 +961,16 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           const skills = boundIds.length === 0 ? [] : ["skill-crib"];
           const instructions = buildDynamicInstructions(resolved);
 
+          const settings = deps.getSettings();
           const entriesView = activeEntries.map((entry) => {
             const libraryHostId = entry.library.hostId ?? primaryHostId;
+            const skillRootMode = resolveSkillRootMode({
+              requested: entry.exposeSkillRootRequested,
+              threadHostId,
+              libraryHostId,
+              primaryHostId,
+              remoteMirrorEnabled: settings.remoteMirrorEnabled,
+            });
             return {
               libraryId: entry.library.id,
               path: entry.library.path,
@@ -966,11 +979,8 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
               lexicons: entry.lexicons,
               instructionsNote: entry.instructionsNote,
               exposeSkillRootRequested: entry.exposeSkillRootRequested,
-              effectiveExposeSkillRoot: resolveEffectiveExposeSkillRoot({
-                requested: entry.exposeSkillRootRequested,
-                threadHostId,
-                libraryHostId,
-              }),
+              effectiveExposeSkillRoot: skillRootMode !== "off",
+              skillRootMode,
               libraryHostId,
               threadHostId,
             };
@@ -1004,12 +1014,18 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             }`,
           ];
           for (const e of entriesView) {
+            const rootLabel =
+              e.skillRootMode === "mirrored"
+                ? "mirrored"
+                : e.skillRootMode === "local"
+                  ? "local"
+                  : "off";
             lines.push(
               `  - ${e.libraryId}: ${e.path}` +
                 (e.scopes ? ` scopes=[${e.scopes.join(", ")}]` : " scopes=<all>") +
-                ` expose_skill_root=${e.effectiveExposeSkillRoot ? "on" : "off"}` +
+                ` expose_skill_root=${rootLabel}` +
                 (e.exposeSkillRootRequested && !e.effectiveExposeSkillRoot
-                  ? " (requested, gated off by host mismatch/unknown)"
+                  ? " (requested, gated off by host mismatch/unknown or disabled remote mirror)"
                   : ""),
             );
           }
@@ -1485,6 +1501,222 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             libId
               ? `Restarted ${closed} active worker(s) for library ${libId}.`
               : `Restarted ${closed} active worker(s).`,
+          );
+        },
+      }),
+
+      "mirror status": cliCommand({
+        summary: "Inspect mirrored skill revisions on one or all connected remote hosts",
+        positionals: [
+          {
+            name: "host",
+            description: "Optional remote hostId (defaults to all connected non-primary hosts)",
+            required: false,
+          },
+        ],
+        options: {
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input, ctx) {
+          const settings = deps.getSettings();
+          const primaryHostId = await deps.getPrimaryHostId();
+          const explicitHost = input.positionals.host?.trim();
+
+          if (explicitHost && primaryHostId && explicitHost === primaryHostId) {
+            throw new PluginCliError(
+              `Host ${JSON.stringify(explicitHost)} is the primary BB server host; remote mirrors apply only to other hosts.`,
+              { code: "invalid_value" },
+            );
+          }
+
+          const targetHosts = explicitHost
+            ? [{ id: explicitHost, name: explicitHost, status: "connected" }]
+            : (await deps.listRemoteHosts(ctx.signal)).filter(
+                (h) => h.status === "connected",
+              );
+
+          const hosts: Array<{
+            hostId: string;
+            name: string;
+            ok: boolean;
+            platform: string | null;
+            rootDir: string | null;
+            totalRevisions: number;
+            totalBytes: number;
+            entries: Array<{
+              libraryId: string;
+              skillId: string;
+              revision: string;
+              fileCount: number;
+              totalBytes: number;
+              path: string;
+            }>;
+            error: string | null;
+          }> = [];
+
+          for (const h of targetHosts) {
+            try {
+              const st = await deps.mirror.getHostStatus(h.id, ctx.signal);
+              hosts.push({
+                hostId: h.id,
+                name: h.name,
+                ok: true,
+                platform: st.platform,
+                rootDir: st.rootDir,
+                totalRevisions: st.totalRevisions,
+                totalBytes: st.totalBytes,
+                entries: st.entries,
+                error: null,
+              });
+            } catch (error) {
+              hosts.push({
+                hostId: h.id,
+                name: h.name,
+                ok: false,
+                platform: null,
+                rootDir: null,
+                totalRevisions: 0,
+                totalBytes: 0,
+                entries: [],
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+
+          const payload = {
+            enabled: settings.remoteMirrorEnabled,
+            maxMb: settings.remoteMirrorMaxMb,
+            timeoutMs: settings.remoteMirrorTimeoutMs,
+            hosts,
+          };
+
+          const lines = [
+            `Remote skill mirror: ${
+              settings.remoteMirrorEnabled
+                ? `enabled (max ${settings.remoteMirrorMaxMb} MiB, timeout ${Math.round(settings.remoteMirrorTimeoutMs / 1000)}s)`
+                : "disabled"
+            }`,
+          ];
+          if (hosts.length === 0) {
+            lines.push("No connected remote hosts found.");
+          } else {
+            for (const h of hosts) {
+              if (!h.ok) {
+                lines.push(`  - ${h.name} (${h.hostId}): error (${h.error})`);
+                continue;
+              }
+              const kb = Math.round(h.totalBytes / 1024);
+              lines.push(
+                `  - ${h.name} (${h.hostId}, ${h.platform}): ${h.totalRevisions} revision(s), ${kb} KiB`,
+              );
+              for (const e of h.entries) {
+                lines.push(
+                  `      ${e.libraryId}/${e.skillId} [${e.revision}] (${e.fileCount} files, ${Math.round(e.totalBytes / 1024)} KiB)`,
+                );
+              }
+            }
+          }
+
+          const anyError = hosts.some((h) => !h.ok);
+          return reply(input.options.json, payload, lines.join("\n"), anyError ? 1 : 0);
+        },
+      }),
+
+      "mirror clear": cliCommand({
+        summary: "Clear mirrored skill revisions on one or all connected remote hosts",
+        positionals: [
+          {
+            name: "host",
+            description: "Optional remote hostId (defaults to all connected non-primary hosts)",
+            required: false,
+          },
+        ],
+        options: {
+          library: {
+            type: "string",
+            aliases: ["lib"],
+            description: "Optional library id filter",
+          },
+          json: { type: "boolean", description: "Emit machine-readable JSON" },
+        },
+        async run(input, ctx) {
+          const primaryHostId = await deps.getPrimaryHostId();
+          const explicitHost = input.positionals.host?.trim();
+          if (explicitHost && primaryHostId && explicitHost === primaryHostId) {
+            throw new PluginCliError(
+              `Host ${JSON.stringify(explicitHost)} is the primary BB server host; remote mirrors apply only to other hosts.`,
+              { code: "invalid_value" },
+            );
+          }
+
+          let libraryId: string | null = null;
+          if (input.options.library !== undefined) {
+            try {
+              libraryId = libraryIdSchema.parse(input.options.library);
+            } catch (error) {
+              wrapValidationError(error);
+            }
+          }
+
+          const targetHosts = explicitHost
+            ? [{ id: explicitHost, name: explicitHost, status: "connected" }]
+            : (await deps.listRemoteHosts(ctx.signal)).filter(
+                (h) => h.status === "connected",
+              );
+
+          const results: Array<{
+            hostId: string;
+            name: string;
+            ok: boolean;
+            removedRevisions: number;
+            skippedBusy: number;
+            freedBytes: number;
+            error: string | null;
+          }> = [];
+
+          for (const h of targetHosts) {
+            try {
+              const res = await deps.mirror.clearHostMirrors(h.id, {
+                libraryId,
+                signal: ctx.signal,
+              });
+              results.push({
+                hostId: h.id,
+                name: h.name,
+                ok: true,
+                removedRevisions: res.removedRevisions,
+                skippedBusy: res.skippedBusy,
+                freedBytes: res.freedBytes,
+                error: null,
+              });
+            } catch (error) {
+              results.push({
+                hostId: h.id,
+                name: h.name,
+                ok: false,
+                removedRevisions: 0,
+                skippedBusy: 0,
+                freedBytes: 0,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+
+          const lines =
+            results.length === 0
+              ? ["No connected remote hosts found."]
+              : results.map((r) =>
+                  r.ok
+                    ? `Cleared ${r.removedRevisions} revision(s) (${Math.round(r.freedBytes / 1024)} KiB) on ${r.name} (${r.hostId})${r.skippedBusy > 0 ? `, ${r.skippedBusy} busy skipped` : ""}.`
+                    : `Failed to clear mirrors on ${r.name} (${r.hostId}): ${r.error}`,
+                );
+
+          const anyError = results.some((r) => !r.ok);
+          return reply(
+            input.options.json,
+            { libraryId, results },
+            lines.join("\n"),
+            anyError ? 1 : 0,
           );
         },
       }),

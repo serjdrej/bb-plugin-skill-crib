@@ -25,7 +25,17 @@ function makeOverviewFixture() {
       driftCheckIntervalHours: 24,
       driftCheckNotify: true,
       driftCheckTimeoutMs: 180_000,
+      remoteMirrorEnabled: true,
+      remoteMirrorMaxMb: 16,
+      remoteMirrorTimeoutMs: 30_000,
     },
+    remoteHosts: [
+      {
+        id: "host_remote_win",
+        name: "RemoteWorker",
+        status: "connected",
+      },
+    ],
     libraries: [
       {
         id: "legal",
@@ -320,6 +330,7 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
                 instructionsNote: null,
                 exposeSkillRootRequested: false,
                 effectiveExposeSkillRoot: false,
+                skillRootMode: "off" as const,
                 libraryHostId: "host_server",
                 threadHostId: "host_server",
               },
@@ -416,6 +427,7 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
                 instructionsNote: null,
                 exposeSkillRootRequested: false,
                 effectiveExposeSkillRoot: false,
+                skillRootMode: "off" as const,
                 libraryHostId: "host_server",
                 threadHostId: "host_server",
               },
@@ -544,8 +556,9 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
                 instructionsNote: null,
                 exposeSkillRootRequested: true,
                 effectiveExposeSkillRoot: true,
+                skillRootMode: "mirrored" as const,
                 libraryHostId: "host_server",
-                threadHostId: "host_server",
+                threadHostId: "host_remote_win",
               },
             ],
             threadBinding: null,
@@ -558,6 +571,7 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
     await waitFor(() => {
       expect(globalSection.getByText("legal")).toBeTruthy();
       expect(globalSection.getByText("global")).toBeTruthy();
+      expect(globalSection.getByText(/root mirrored/i)).toBeTruthy();
     });
     globalSection.lifecycle.unmount();
   });
@@ -661,5 +675,73 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
       expect(libSlot.getByText(/Suppressed 1 false global index-stale/i)).toBeTruthy();
     });
     libSlot.lifecycle.unmount();
+  });
+
+  it("renders remote skill mirror controls in WorkersTab and inspects/clears mirrors on demand", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const navPanel = app.navPanels[0]!;
+    const fixture = makeOverviewFixture();
+    let cleared = false;
+
+    const workersSlot = renderSlot(
+      navPanel,
+      { subPath: "workers" },
+      {
+        experimental_rpcContract: skillCribRpc,
+        rpc: {
+          overview: async () => fixture,
+          mirror_status: async ({ hostId }: { hostId: string }) => ({
+            hostId,
+            platform: "win32",
+            rootDir: "C:\\mirrors\\m",
+            totalRevisions: cleared ? 0 : 1,
+            totalBytes: cleared ? 0 : 4096,
+            entries: cleared
+              ? []
+              : [
+                  {
+                    skillKey: "demo-12345678",
+                    libraryId: "legal",
+                    skillId: "ru/contracts/nda",
+                    digest: "a".repeat(64),
+                    revision: "aaaaaaaaaaaa",
+                    path: "C:\\mirrors\\m\\demo-12345678\\aaaaaaaaaaaa",
+                    fileCount: 3,
+                    totalBytes: 4096,
+                    createdAt: 1000,
+                    lastUsedAt: 2000,
+                  },
+                ],
+          }),
+          mirror_clear: async ({ hostId }: { hostId: string }) => {
+            cleared = true;
+            return {
+              hostId,
+              removedRevisions: 1,
+              skippedBusy: 0,
+              freedBytes: 4096,
+            };
+          },
+        } as never,
+      },
+    );
+
+    await waitFor(() => {
+      expect(workersSlot.getByText("Remote skill mirrors")).toBeTruthy();
+      expect(workersSlot.getByText("RemoteWorker")).toBeTruthy();
+    });
+    // Viewing WorkersTab does NOT eagerly wake remote host workers
+    expect(workersSlot.inspection.rpcCalls.some((c) => c.method === "mirror_status")).toBe(false);
+
+    fireEvent.click(workersSlot.getByText("Inspect"));
+    await waitFor(() => {
+      expect(workersSlot.getByText("legal/ru/contracts/nda")).toBeTruthy();
+    });
+
+    fireEvent.click(workersSlot.getByText("Clear"));
+    await waitFor(() => {
+      expect(workersSlot.getByText(/No mirrored skills cached on this host/i)).toBeTruthy();
+    });
+    workersSlot.lifecycle.unmount();
   });
 });

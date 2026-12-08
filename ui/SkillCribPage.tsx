@@ -156,6 +156,7 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
             {tab === "workers" ? (
               <WorkersTab
                 workers={data.workers}
+                remoteHosts={data.remoteHosts}
                 primaryHostId={data.primaryHostId}
                 settings={data.settings}
                 isFetching={overview.isFetching}

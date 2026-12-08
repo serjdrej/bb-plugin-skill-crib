@@ -82,14 +82,29 @@ export function getAliasesOverrideWarning(
   );
 }
 
+export type SkillRootMode = "local" | "mirrored" | "off";
+
+export function resolveSkillRootMode(args: {
+  requested: boolean;
+  threadHostId: string | null;
+  libraryHostId: string | null;
+  primaryHostId?: string | null;
+  remoteMirrorEnabled?: boolean;
+}): SkillRootMode {
+  if (!args.requested) return "off";
+  if (!args.threadHostId || !args.libraryHostId) return "off";
+  if (args.threadHostId === args.libraryHostId) return "local";
+  // Never mirror onto the primary BB server host itself (e.g. if a library declared another hostId).
+  if (args.primaryHostId && args.threadHostId === args.primaryHostId) return "off";
+  return args.remoteMirrorEnabled ? "mirrored" : "off";
+}
+
 export function resolveEffectiveExposeSkillRoot(args: {
   requested: boolean;
   threadHostId: string | null;
   libraryHostId: string | null;
 }): boolean {
-  if (!args.requested) return false;
-  if (!args.threadHostId || !args.libraryHostId) return false;
-  return args.threadHostId === args.libraryHostId;
+  return resolveSkillRootMode({ ...args, remoteMirrorEnabled: false }) === "local";
 }
 
 export function mergeLibraryEntry(

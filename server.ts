@@ -7,8 +7,10 @@ import { z } from "zod";
 import { SkillCatalogCache } from "./src/catalog-cache.js";
 import { createSkillCribCli } from "./src/cli.js";
 import { DriftMonitor } from "./src/drift.js";
+import { skillCribHostContract } from "./src/host-contract.js";
 import { buildDynamicInstructions } from "./src/instructions.js";
 import { createSkillMentionProvider, type ThreadProjectLookupResult } from "./src/mentions.js";
+import { RemoteSkillMirror, rewriteRemoteReadSkillResult } from "./src/mirror.js";
 import {
   CircuitOpenError,
   WorkerPool,
@@ -33,8 +35,9 @@ import {
 } from "./src/schema.js";
 import {
   ConfigStore,
-  resolveEffectiveExposeSkillRoot,
+  resolveSkillRootMode,
   type ResolvedLibraryEntry,
+  type SkillRootMode,
 } from "./src/store.js";
 import { WorkerError } from "./src/worker.js";
 
@@ -69,6 +72,9 @@ function toRuntimeSettings(raw: {
   driftCheckIntervalHours: number;
   driftCheckNotify: boolean;
   driftCheckTimeoutMs: number;
+  remoteMirrorEnabled: boolean;
+  remoteMirrorMaxMb: number;
+  remoteMirrorTimeoutMs: number;
 }): PluginRuntimeSettings {
   return {
     command: raw.command.trim() || DEFAULT_RUNTIME_SETTINGS.command,
@@ -82,6 +88,9 @@ function toRuntimeSettings(raw: {
     driftCheckIntervalHours: raw.driftCheckIntervalHours,
     driftCheckNotify: Boolean(raw.driftCheckNotify),
     driftCheckTimeoutMs: raw.driftCheckTimeoutMs,
+    remoteMirrorEnabled: Boolean(raw.remoteMirrorEnabled),
+    remoteMirrorMaxMb: raw.remoteMirrorMaxMb,
+    remoteMirrorTimeoutMs: raw.remoteMirrorTimeoutMs,
   };
 }
 
@@ -183,6 +192,26 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
         default: DEFAULT_RUNTIME_SETTINGS.driftCheckTimeoutMs,
         experimental_schema: z.number().int().min(10_000).max(600_000),
       },
+      remoteMirrorEnabled: {
+        type: "boolean",
+        label: "Mirror skill_root to remote hosts",
+        description: "Lazily mirror opt-in `exposeSkillRoot` skill directories onto remote BB execution hosts via `bb.host` so local scripts run cross-machine.",
+        default: DEFAULT_RUNTIME_SETTINGS.remoteMirrorEnabled,
+      },
+      remoteMirrorMaxMb: {
+        type: "number",
+        label: "Remote mirror max skill size (MiB)",
+        description: "Maximum uncompressed size of a single skill directory allowed to mirror to a remote host (1–24 MiB).",
+        default: DEFAULT_RUNTIME_SETTINGS.remoteMirrorMaxMb,
+        experimental_schema: z.number().int().min(1).max(24),
+      },
+      remoteMirrorTimeoutMs: {
+        type: "number",
+        label: "Remote mirror timeout (ms)",
+        description: "Timeout in milliseconds for `bb.host` mirror sync RPC calls to remote execution hosts.",
+        default: DEFAULT_RUNTIME_SETTINGS.remoteMirrorTimeoutMs,
+        experimental_schema: z.number().int().min(5_000).max(120_000),
+      },
     });
 
     let currentSettings = toRuntimeSettings(await settingsHandle.get());
@@ -215,6 +244,20 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       },
     });
     await driftMonitor.hydrate();
+
+    const hostClient = bb.hosts.experimental_client({
+      contract: skillCribHostContract,
+    });
+
+    const remoteMirror = new RemoteSkillMirror({
+      hostClient,
+      getSettings: () => currentSettings,
+      log: bb.log,
+    });
+
+    const unsubscribeHostWorkerExit = hostClient.experimental_onWorkerExit(({ hostId }) => {
+      remoteMirror.invalidateHost(hostId);
+    });
 
     const pool = new WorkerPool({
       settings: currentSettings,
@@ -318,6 +361,26 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       }
     }
 
+    async function listRemoteHosts(
+      signal?: AbortSignal,
+    ): Promise<Array<{ id: string; name: string; status: string }>> {
+      try {
+        const [hosts, primaryHostId] = await Promise.all([
+          bb.sdk.hosts.list({ signal }),
+          getPrimaryHostId(),
+        ]);
+        return hosts
+          .filter((h) => h.id !== primaryHostId)
+          .map((h) => ({
+            id: h.id,
+            name: h.name,
+            status: h.status,
+          }));
+      } catch {
+        return [];
+      }
+    }
+
     const mentionController = createSkillMentionProvider({
       store,
       pool,
@@ -329,6 +392,11 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
 
     function notifyStateMutation(event: StateMutationEvent): void {
       catalogCache.invalidate(event.libraryId);
+      if (event.libraryId) {
+        remoteMirror.invalidateLibrary(event.libraryId);
+      } else {
+        remoteMirror.invalidateAll();
+      }
       mentionController.invalidate({
         libraryId: event.libraryId,
         threadId: event.threadId,
@@ -406,18 +474,30 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       }
 
       const entry = selection.entry;
-      let exposeSkillRoot = false;
+      let threadHostId: string | null = null;
+      let libraryHostId: string | null = null;
+      let skillRootMode: SkillRootMode = "off";
+
       if (entry.exposeSkillRootRequested) {
-        const [threadHostId, libraryHostId] = await Promise.all([
+        const [resolvedThreadHostId, primaryHostId] = await Promise.all([
           getThreadHostId(ctx.threadId, { signal: ctx.signal }),
-          entry.library.hostId ? Promise.resolve(entry.library.hostId) : getPrimaryHostId(),
+          getPrimaryHostId(),
         ]);
-        exposeSkillRoot = resolveEffectiveExposeSkillRoot({
+        threadHostId = resolvedThreadHostId;
+        libraryHostId = entry.library.hostId ?? primaryHostId;
+        skillRootMode = resolveSkillRootMode({
           requested: true,
           threadHostId,
           libraryHostId,
+          primaryHostId,
+          remoteMirrorEnabled: currentSettings.remoteMirrorEnabled,
         });
       }
+
+      // Reuse the same warm `--expose-skill-root` worker on the server host for both local
+      // and remote-mirrored sessions; `read_skill` strips & rewrites `skill_root` fail-closed
+      // before returning to any non-local host.
+      const exposeSkillRoot = skillRootMode === "local" || skillRootMode === "mirrored";
 
       const profile: WorkerProfile = {
         libraryId: entry.library.id,
@@ -429,7 +509,21 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       };
 
       try {
-        return await pool.callTool(profile, toolName, forwardedArgs, ctx.signal);
+        const toolResult = await pool.callTool(profile, toolName, forwardedArgs, ctx.signal);
+        if (toolName === "read_skill" && skillRootMode === "mirrored" && threadHostId) {
+          const skillId =
+            typeof forwardedArgs.skill_id === "string" ? forwardedArgs.skill_id : "";
+          return await rewriteRemoteReadSkillResult({
+            result: toolResult,
+            mirror: remoteMirror,
+            hostId: threadHostId,
+            libraryId: entry.library.id,
+            skillId,
+            signal: ctx.signal,
+            log: bb.log,
+          });
+        }
+        return toolResult;
       } catch (error) {
         if (error instanceof CircuitOpenError) {
           bb.log.error(`[tool:${toolName}] ${error.message}`);
@@ -531,9 +625,11 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
         pool,
         catalog: catalogCache,
         drift: driftMonitor,
+        mirror: remoteMirror,
         mentions: mentionController,
         getSettings: () => currentSettings,
         getPrimaryHostId,
+        listRemoteHosts,
         getThreadInfo: (threadId, signal) => getThreadInfo(threadId, { signal, fresh: true }),
         getThreadProjectId,
         onMutate: notifyStateMutation,
@@ -550,8 +646,10 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
         store,
         pool,
         drift: driftMonitor,
+        mirror: remoteMirror,
         getSettings: () => currentSettings,
         getPrimaryHostId,
+        listRemoteHosts,
         getThreadInfo: (threadId, signal) => getThreadInfo(threadId, { signal, fresh: true }),
         onMutate: notifyStateMutation,
         runCommand: options?.runCommand,
@@ -567,6 +665,7 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
     settingsHandle.onChange((next) => {
       currentSettings = toRuntimeSettings(next);
       catalogCache.invalidate();
+      remoteMirror.invalidateAll();
       void pool
         .updateSettings(currentSettings)
         .then(() => {
@@ -607,6 +706,7 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
       threadHostCache.clear();
     });
     bb.events.on("experimental_host.deleted", ({ host }) => {
+      remoteMirror.invalidateHost(host.id);
       if (cachedPrimaryHostId === host.id) {
         cachedPrimaryHostId = null;
       }
@@ -619,10 +719,12 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
 
     // 9. Dispose all background work and pooled worker processes cleanly on unload/reload/shutdown.
     bb.onDispose(async () => {
+      unsubscribeHostWorkerExit();
       threadHostCache.clear();
       threadProjectCache.clear();
       catalogCache.dispose();
       driftMonitor.dispose();
+      remoteMirror.dispose();
       mentionController.invalidate();
       await pool.dispose();
       bb.log.info("disposed");

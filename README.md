@@ -9,7 +9,7 @@ Native BB plugin (`@get-bb/plugin-sdk`) integrating [skill-crib](https://github.
 - **Zero-overhead by default, optional global access:** by default, projects and threads without bindings receive `tools: []`, `skills: []`, and `null` instructions. Optionally toggle global default access (`bb skill-crib default --all` or in the Bindings UI) so unbound sessions automatically see all registered libraries while project/thread bindings and `--disable` opt-outs still take precedence.
 - **Single- and multi-library bindings:** bind one or multiple libraries to a project or override per thread. Single-library sessions omit `library` for 100% parity with `skill-crib`; multi-library sessions narrow schemas to require `library` from an enum of bound IDs.
 - **Pooled `skill-crib serve` stdio workers:** persistent MCP `2025-11-25` JSON-RPC 2.0 workers keyed by resolved profile, with FIFO serialization, timeouts, crash retry with circuit breaker, LRU cap, idle TTL eviction, and clean disposal.
-- **Cross-machine safety:** `server.ts` runs on the BB server host next to the libraries so remote hosts work seamlessly; `--expose-skill-root` is gated fail-closed on `threadHostId === libraryHostId`.
+- **Cross-machine safety & `bb.host` skill mirroring (Phase 4):** `server.ts` runs on the BB server host next to the libraries so remote execution hosts work seamlessly. Libraries or bindings that opt in to `exposeSkillRoot` expose the direct path on same-host sessions (`local`), or lazily mirror the skill's servable directory as an immutable content-addressed revision onto remote execution hosts via `bb.host` (`mirrored`, fail-closed on any error, cross-platform across macOS/Linux/Windows, zero overhead on single-machine setups).
 - **Declarative CLI (`bb skill-crib`):** manage libraries, bindings, resolved profiles, worker status/restart, and delegate `index`, `doctor`, and `check` directly to `skill-crib`.
 
 ### Composer Mentions, Catalog & UI Surfaces (Phase 2 / 2.1)
@@ -38,6 +38,9 @@ Editable via BB Settings or `bb plugin config skill-crib set <key> <value>`:
 - `driftCheckIntervalHours` (default `24`): minimum hours between automatic drift checks per library (`1..168`).
 - `driftCheckNotify` (default `true`): send a BB push notification when a scheduled run detects new drift.
 - `driftCheckTimeoutMs` (default `180000`): per-library timeout in ms for `skill-crib check`.
+- `remoteMirrorEnabled` (default `true`): lazily mirror opt-in `exposeSkillRoot` skill directories onto remote BB execution hosts via `bb.host`.
+- `remoteMirrorMaxMb` (default `16`): maximum uncompressed size in MiB of one mirrored skill directory (`1..24`).
+- `remoteMirrorTimeoutMs` (default `30000`): per-call timeout in ms for `bb.host` mirror sync RPCs (`5000..120000`).
 
 ## CLI Quick Reference
 
@@ -64,6 +67,8 @@ bb skill-crib index my-lib
 bb skill-crib doctor [my-lib] [--prune]
 bb skill-crib check my-lib [--sources /path/to/sources.json]
 bb skill-crib drift [--check [my-lib]]
+bb skill-crib mirror status [hostId]
+bb skill-crib mirror clear [hostId] [--library my-lib]
 bb skill-crib status --ping
 bb skill-crib restart
 ```

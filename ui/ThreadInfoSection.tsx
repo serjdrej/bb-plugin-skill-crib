@@ -83,11 +83,14 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
         getKey={(entry) => entry.libraryId}
         renderItem={(entry) => {
           const scopeLabel = entry.scopes ? entry.scopes.join(", ") : "all skills";
-          const rootSuffix = entry.effectiveExposeSkillRoot
-            ? " · root on"
-            : entry.exposeSkillRootRequested
-              ? " · root gated"
-              : "";
+          const rootSuffix =
+            entry.skillRootMode === "mirrored"
+              ? " · root mirrored"
+              : entry.skillRootMode === "local"
+                ? " · root on"
+                : entry.exposeSkillRootRequested
+                  ? " · root gated"
+                  : "";
           return (
             <InfoListRow
               leading={<HostIcon name="Layers" className="w-3 h-3" />}

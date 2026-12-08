@@ -127,7 +127,7 @@ const MODE_OPTIONS = [
 
 const EXPOSE_ROOT_OPTIONS = [
   { value: "inherit", label: "Inherit library default" },
-  { value: "on", label: "Force enable (same host only)" },
+  { value: "on", label: "Force enable (local or mirrored)" },
   { value: "off", label: "Force disable" },
 ] as const;
 
@@ -747,7 +747,7 @@ export function BindingsTab({
           <input
             className="sc-input sc-mono"
             value={previewHostId}
-            placeholder="host_... (for testing expose_skill_root host-match gate)"
+            placeholder="host_... (for testing local vs remote mirrored skill_root)"
             onChange={(e) => setPreviewHostId(e.target.value)}
           />
         </label>
@@ -773,9 +773,13 @@ export function BindingsTab({
                 <span className="sc-kv-label">{entry.libraryId}</span>
                 <span className="sc-mono">
                   scopes={entry.scopes ? entry.scopes.join(",") : "<all>"} · expose_skill_root=
-                  {entry.effectiveExposeSkillRoot ? "on" : "off"}
+                  {entry.skillRootMode === "mirrored"
+                    ? "mirrored"
+                    : entry.skillRootMode === "local"
+                      ? "local"
+                      : "off"}
                   {entry.exposeSkillRootRequested && !entry.effectiveExposeSkillRoot
-                    ? " (gated off by host mismatch/unknown)"
+                    ? " (gated off by host mismatch/unknown or disabled remote mirror)"
                     : ""}
                 </span>
               </div>
@@ -1020,7 +1024,7 @@ export function BindingsTab({
 
               <div className="sc-field">
                 <span className="sc-label">
-                  <code>--expose-skill-root</code> policy (gated to same host)
+                  <code>--expose-skill-root</code> policy (local on same host, or bb.host mirrored remotely)
                 </span>
                 <SelectField
                   value={form.exposeSkillRootMode}

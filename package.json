@@ -1,12 +1,13 @@
 {
   "name": "bb-plugin-skill-crib",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "type": "module",
   "files": [
     "dist",
     "skills",
     "server.ts",
+    "host.ts",
     "app.tsx",
     "app.css",
     "src",
@@ -32,6 +33,7 @@
       "icon": "Layers"
     },
     "server": "./server.ts",
+    "host": "./host.ts",
     "app": "./app.tsx",
     "skills": [
       "skills"
