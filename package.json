@@ -2,10 +2,20 @@
   "name": "bb-plugin-skill-crib",
   "version": "0.1.2",
   "license": "MIT",
+  "author": "serjdrej",
+  "homepage": "https://github.com/serjdrej/bb-plugin-skill-crib#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/serjdrej/bb-plugin-skill-crib.git"
+  },
+  "bugs": {
+    "url": "https://github.com/serjdrej/bb-plugin-skill-crib/issues"
+  },
   "type": "module",
   "files": [
     "dist",
     "skills",
+    "screenshots",
     "server.ts",
     "host.ts",
     "app.tsx",
@@ -41,7 +51,13 @@
     ]
   },
   "bbMarketplace": {
-    "category": "memory-and-context"
+    "category": "memory-and-context",
+    "screenshots": [
+      "./screenshots/libraries.png",
+      "./screenshots/explorer.png",
+      "./screenshots/bindings.png",
+      "./screenshots/thread-skills.png"
+    ]
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

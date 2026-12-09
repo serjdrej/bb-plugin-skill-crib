@@ -437,9 +437,15 @@ export function BindingsTab({
     <div className="sc-stack">
       <div className="sc-bar">
         <span className="sc-subtle">
-          {defaultAccessMode === "all"
-            ? "Global default is ON: unbound sessions see all registered libraries. Explicit bindings and Disable overrides take precedence."
-            : "Unbound projects have zero token overhead (`tools: []`, `skills: []`, `instructions: null`). Changes take effect on the next session start or resume."}
+          {defaultAccessMode === "all" ? (
+            "Global default is ON: unbound sessions see all registered libraries. Explicit bindings and Disable overrides take precedence."
+          ) : (
+            <>
+              Unbound projects have zero token overhead (<code>tools: []</code>,{" "}
+              <code>skills: []</code>, <code>instructions: null</code>). Changes take effect on the
+              next session start or resume.
+            </>
+          )}
         </span>
         <div className="sc-bar-group">
           <button

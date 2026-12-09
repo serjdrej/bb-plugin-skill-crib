@@ -2,6 +2,20 @@
 
 Native BB plugin (`@get-bb/plugin-sdk`) integrating [skill-crib](https://github.com/serjdrej/skill-crib) (`>=0.2.2,<0.3`) into BB projects, threads, composer mentions, scheduled drift monitoring, and UI.
 
+## Installation
+
+Install from the BB Marketplace (`skill-crib`), npm, or GitHub:
+
+```sh
+# From npm
+bb plugin install npm:bb-plugin-skill-crib
+
+# From GitHub release tags
+bb plugin install git:https://github.com/serjdrej/bb-plugin-skill-crib.git@^0.1.2
+```
+
+**Requirements on the BB server host:** [`uvx`](https://docs.astral.sh/uv/) (default runner, resolves `skill-crib>=0.2.2,<0.3` automatically) or an installed `skill-crib` (`>=0.2.2,<0.3`) binary, plus one or more local skill libraries.
+
 ## Features
 
 ### Backend & Agent Surface (Phase 1)
