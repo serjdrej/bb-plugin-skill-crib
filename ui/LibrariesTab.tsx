@@ -495,6 +495,7 @@ export function LibrariesTab({
             onClick={onRefresh}
             disabled={isFetching}
             title="Refresh"
+            aria-label="Refresh"
           >
             <HostIcon name="RotateCcw" className="w-3.5 h-3.5" />
           </button>
@@ -1014,8 +1015,9 @@ export function LibrariesTab({
               }
             />
             <span>
-              Enable <code>--expose-skill-root</code> by default (active only when thread host
-              matches library host)
+              Enable <code>--expose-skill-root</code> by default (direct local path on same host, or
+              lazily mirrored to remote hosts via <code>bb.host</code> when remote mirroring is
+              enabled)
             </span>
           </label>
         </div>

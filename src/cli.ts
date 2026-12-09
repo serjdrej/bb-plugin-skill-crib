@@ -285,7 +285,8 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           },
           "expose-skill-root": {
             type: "boolean",
-            description: "Enable --expose-skill-root by default for this library (still gated by same-host check)",
+            description:
+              "Enable --expose-skill-root by default for this library (direct local path on same host, or lazily mirrored via bb.host on remote hosts when remoteMirrorEnabled is on)",
           },
           "no-expose-skill-root": {
             type: "boolean",
@@ -707,7 +708,8 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           },
           "expose-skill-root": {
             type: "boolean",
-            description: "Opt-in to expose absolute skill_root when thread host matches library host",
+            description:
+              "Opt-in to expose skill_root (direct local path on same host, or lazily mirrored via bb.host on remote hosts when remoteMirrorEnabled is on)",
           },
           "no-expose-skill-root": {
             type: "boolean",
@@ -747,12 +749,9 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
           const target = requireTarget(input.options, ctx, "bind");
 
           if (input.options.disable) {
-            const { binding, affectedLibraryIds } = await deps.store.disableBinding(target);
-            for (const libId of affectedLibraryIds) {
-              await deps.pool.invalidateLibrary(libId);
-            }
+            const { binding } = await deps.store.disableBinding(target);
             deps.onMutate?.({
-              tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
+              tags: [RPC_TAG_STATE],
               ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
             });
             return reply(
@@ -821,11 +820,8 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
             );
           }
 
-          for (const libId of result.affectedLibraryIds) {
-            await deps.pool.invalidateLibrary(libId);
-          }
           deps.onMutate?.({
-            tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
+            tags: [RPC_TAG_STATE],
             ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
           });
 
@@ -879,11 +875,8 @@ export function createSkillCribCli(deps: CliDependencies): PluginCliRegistration
               { code: "binding_not_found" },
             );
           }
-          for (const libId of result.affectedLibraryIds) {
-            await deps.pool.invalidateLibrary(libId);
-          }
           deps.onMutate?.({
-            tags: [RPC_TAG_STATE, RPC_TAG_WORKERS],
+            tags: [RPC_TAG_STATE],
             ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
           });
           return reply(

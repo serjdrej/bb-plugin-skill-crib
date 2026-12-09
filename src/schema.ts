@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 
+export const PLUGIN_VERSION = "0.1.2";
 export const LIBRARY_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const MAX_INSTRUCTIONS_NOTE_CHARS = 300;
 export const SKILL_CRIB_TOOL_NAMES = [

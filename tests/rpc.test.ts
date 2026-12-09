@@ -7,7 +7,7 @@ import {
   makeHostResponse,
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSkillCribPlugin } from "../server.js";
 import type { InvocationBuilder } from "../src/pool.js";
 import { RPC_TAG_STATE, RPC_TAG_WORKERS } from "../src/rpc-contract.js";
@@ -238,8 +238,11 @@ describe("skill-crib live RPC contract & invalidation", () => {
       await harness.behavior.emitThreadEvent("thread.deleted", {
         thread: makeThreadResponse({ id: "thr_temp", projectId: "proj_1" }),
       });
-      await new Promise((r) => setTimeout(r, 20));
-      expect(harness.inspection.experimental_rpcInvalidations.length).toBeGreaterThan(countBeforeDelete);
+      await vi.waitFor(() => {
+        expect(harness.inspection.experimental_rpcInvalidations.length).toBeGreaterThan(
+          countBeforeDelete,
+        );
+      });
 
       // experimental_host.deleted runs cleanly without throwing
       await harness.behavior.emitThreadEvent("experimental_host.deleted", {
@@ -423,6 +426,83 @@ describe("skill-crib live RPC contract & invalidation", () => {
       };
       expect(legacyFalse.binding.entries[0]!.exposeSkillRootMode).toBe("off");
       expect(legacyFalse.binding.entries[0]!.exposeSkillRoot).toBe(false);
+
+      await harness.lifecycle.dispose();
+      await tracker.waitForExit();
+      expect(tracker.running()).toHaveLength(0);
+    } finally {
+      await harness.lifecycle.dispose();
+      tracker.dispose();
+    }
+  });
+
+  it("keeps warm workers alive across bind/unbind and blocks unbound libraries in explorer RPC for bound threads", async () => {
+    const tracker = experimental_trackChildProcesses();
+    const { bb, harness, plugin } = createHarness();
+    await plugin(bb);
+
+    try {
+      await harness.behavior.callRpc("library_upsert", { id: "alpha", path: "/srv/alpha" });
+      await harness.behavior.callRpc("library_upsert", { id: "beta", path: "/srv/beta" });
+      await harness.behavior.callRpc("binding_bind", {
+        targetKind: "project",
+        targetId: "proj_1",
+        library: "alpha",
+      });
+
+      // Warm up worker for alpha
+      const first = (await harness.behavior.callRpc("skills_search", {
+        libraryId: "alpha",
+        query: "first",
+        threadId: "thr_1",
+      })) as { skills: Array<{ description: string }> };
+      const pidMatch1 = first.skills[0]!.description.match(/pid=(\d+)/);
+      expect(pidMatch1).not.toBeNull();
+
+      // Binding/unbinding another project to alpha must NOT invalidate or restart alpha's warm worker
+      const bindOther = (await harness.behavior.callRpc("binding_bind", {
+        targetKind: "project",
+        targetId: "proj_2",
+        library: "alpha",
+      })) as { invalidatedWorkers: number };
+      expect(bindOther.invalidatedWorkers).toBe(0);
+
+      const unbindOther = (await harness.behavior.callRpc("binding_unbind", {
+        targetKind: "project",
+        targetId: "proj_2",
+        library: "alpha",
+      })) as { invalidatedWorkers: number };
+      expect(unbindOther.invalidatedWorkers).toBe(0);
+
+      const second = (await harness.behavior.callRpc("skills_search", {
+        libraryId: "alpha",
+        query: "second",
+        threadId: "thr_1",
+      })) as { skills: Array<{ description: string }> };
+      expect(second.skills[0]!.description).toContain(`pid=${pidMatch1![1]}`);
+
+      // Bound project/thread CANNOT bypass its binding to inspect unbound library `beta`
+      await expect(
+        harness.behavior.callRpc("skills_search", {
+          libraryId: "beta",
+          query: "secret",
+          threadId: "thr_1",
+        }),
+      ).rejects.toMatchObject({ code: "forbidden" });
+      await expect(
+        harness.behavior.callRpc("skills_read", {
+          libraryId: "beta",
+          skillId: "core/guide",
+          projectId: "proj_1",
+        }),
+      ).rejects.toMatchObject({ code: "forbidden" });
+
+      // Global explorer (no projectId/threadId) can still browse `beta`
+      const globalBeta = (await harness.behavior.callRpc("skills_search", {
+        libraryId: "beta",
+        query: "ok",
+      })) as { error: string | null };
+      expect(globalBeta.error).toBeNull();
 
       await harness.lifecycle.dispose();
       await tracker.waitForExit();

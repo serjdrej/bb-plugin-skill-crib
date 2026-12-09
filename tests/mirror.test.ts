@@ -31,7 +31,9 @@ import {
   computeBundleTreeDigest,
   validateBundleRelativePath,
 } from "../src/host-contract.js";
+import { RemoteSkillMirror } from "../src/mirror.js";
 import type { InvocationBuilder } from "../src/pool.js";
+import { DEFAULT_RUNTIME_SETTINGS } from "../src/schema.js";
 import { buildServeArgs } from "../src/runner.js";
 import { SkillBundleLimitError, packSkillBundle, scanSkillTree } from "../src/skill-bundle.js";
 
@@ -642,5 +644,115 @@ describe("Phase 4 end-to-end server <-> host skill_root mirroring", () => {
       await hostHarness.experimental_dispose();
       tracker.dispose();
     }
+  });
+
+  it("rejects Windows superscript COM/LPT reserved names, replaces dangling revDir symlinks, and guards checkMirror against clear races", async () => {
+    // 1) Superscript Windows reserved device names (COM¹, LPT², LPT³)
+    expect(validateBundleRelativePath("COM\u00b9.txt", { strictWindows: true })).toMatch(
+      /Windows reserved device name/i,
+    );
+    expect(validateBundleRelativePath("sub/LPT\u00b2", { strictWindows: true })).toMatch(
+      /Windows reserved device name/i,
+    );
+    expect(validateBundleRelativePath("LPT\u00b3.md", { strictWindows: true })).toMatch(
+      /Windows reserved device name/i,
+    );
+
+    // 2) Pre-existing dangling symlink at revDir is removed before rename in host.ts putMirror
+    const root = makeTempDir("sc-dangling-rev-");
+    const skillDir = join(root, "lib", "core", "calc");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, "SKILL.md"), "# Calc\n", "utf8");
+    const scanned = scanSkillTree(skillDir, { maxBytes: 1024 * 1024 });
+    const packed = packSkillBundle(scanned);
+    const skillKey = buildMirrorSkillKey("tools", "core/calc");
+    const rev12 = scanned.digest.slice(0, 12);
+
+    const dataDir = join(root, "host-data");
+    const hostTmp = join(root, "host-tmp");
+    const hostHarness = experimental_createHostEntryHarness(createSkillCribHostEntry(), {
+      experimental_paths: { dataDir, tempDir: hostTmp },
+    });
+    try {
+      const mirrorBase = join(dataDir, "m");
+      const targetRevDir = join(mirrorBase, skillKey, rev12);
+      mkdirSync(join(mirrorBase, skillKey), { recursive: true });
+      symlinkSync(join(root, "does-not-exist-target"), targetRevDir);
+
+      const put = await hostHarness.experimental_call("putMirror", {
+        skillKey,
+        libraryId: "tools",
+        skillId: "core/calc",
+        digest: scanned.digest,
+        fileCount: scanned.fileCount,
+        totalBytes: scanned.totalBytes,
+        archiveGzipBase64: packed.archiveGzipBase64,
+      });
+      expect(put.path).toBe(targetRevDir);
+      expect(readFileSync(join(put.path, "SKILL.md"), "utf8")).toBe("# Calc\n");
+    } finally {
+      await hostHarness.experimental_dispose();
+    }
+
+    // 3) Race: clearHostMirrors completes while checkMirror is in flight -> ensureSkillMirrored does NOT return stale check hit
+    let releaseCheck!: () => void;
+    const checkGate = new Promise<void>((resolve) => {
+      releaseCheck = resolve;
+    });
+    let checkStarted!: () => void;
+    const checkStartedPromise = new Promise<void>((resolve) => {
+      checkStarted = resolve;
+    });
+    let putCalls = 0;
+
+    const mirror = new RemoteSkillMirror({
+      hostClient: {
+        call: async (method: string) => {
+          if (method === "checkMirror") {
+            checkStarted();
+            await checkGate;
+            return {
+              exists: true,
+              path: "/remote/stale-deleted-path",
+              platform: "linux",
+              fileCount: scanned.fileCount,
+              totalBytes: scanned.totalBytes,
+            };
+          }
+          if (method === "clearMirrors") {
+            return { removedRevisions: 1, skippedBusy: 0, freedBytes: 64 };
+          }
+          if (method === "putMirror") {
+            putCalls += 1;
+            return {
+              path: "/remote/fresh-uploaded-path",
+              platform: "linux",
+              reused: false,
+              prunedRevisions: 0,
+              fileCount: scanned.fileCount,
+              totalBytes: scanned.totalBytes,
+            };
+          }
+          throw new Error(`Unexpected method ${method}`);
+        },
+      } as never,
+      getSettings: () => DEFAULT_RUNTIME_SETTINGS,
+      log: { info: () => {}, warn: () => {} },
+    });
+
+    const syncPromise = mirror.ensureSkillMirrored({
+      hostId: "host_remote",
+      libraryId: "tools",
+      skillId: "core/calc",
+      serverSkillRoot: skillDir,
+    });
+    await checkStartedPromise;
+    await mirror.clearHostMirrors("host_remote");
+    releaseCheck();
+
+    const synced = await syncPromise;
+    expect(putCalls).toBe(1);
+    expect(synced.source).toBe("uploaded");
+    expect(synced.remotePath).toBe("/remote/fresh-uploaded-path");
   });
 });

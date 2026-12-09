@@ -9,7 +9,22 @@ export const SKILL_CRIB_BASE_INSTRUCTIONS =
   "to a skill are listed under resources; read one with read_skill_resource. " +
   "Nothing here writes to the library or runs a file.";
 
-const MAX_INSTRUCTIONS_CHARS = 32_000;
+export const MAX_INSTRUCTIONS_CHARS = 32_000;
+
+/** Truncate UTF-16 string without splitting a surrogate pair at the boundary. */
+function sliceUtf16Safe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  let end = maxChars;
+  if (end > 0) {
+    const lastCode = text.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
 
 function formatSingleLibraryInstructions(entry: ResolvedLibraryEntry): string {
   const parts = [SKILL_CRIB_BASE_INSTRUCTIONS];
@@ -45,10 +60,7 @@ function formatMultiLibraryInstructions(entries: readonly ResolvedLibraryEntry[]
     lines.push(line);
   }
 
-  const combined = lines.join("\n");
-  return combined.length <= MAX_INSTRUCTIONS_CHARS
-    ? combined
-    : combined.slice(0, MAX_INSTRUCTIONS_CHARS);
+  return sliceUtf16Safe(lines.join("\n"), MAX_INSTRUCTIONS_CHARS);
 }
 
 /**
@@ -60,7 +72,7 @@ export function buildDynamicInstructions(resolved: ResolvedBinding | null): stri
     return null;
   }
   if (resolved.entries.length === 1) {
-    return formatSingleLibraryInstructions(resolved.entries[0]!);
+    return sliceUtf16Safe(formatSingleLibraryInstructions(resolved.entries[0]!), MAX_INSTRUCTIONS_CHARS);
   }
   return formatMultiLibraryInstructions(resolved.entries);
 }

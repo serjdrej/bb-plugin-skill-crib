@@ -276,8 +276,18 @@ export function createSkillCribRpcHandlers(
           message: "Skills are disabled for this target.",
         });
       }
-      if (resolved && !resolved.disabled && resolved.entries.length > 0) {
+      if (
+        resolved &&
+        !resolved.disabled &&
+        (resolved.entries.length > 0 || resolved.missingLibraryIds.length > 0)
+      ) {
         entry = resolved.entries.find((item) => item.library.id === args.libraryId) ?? null;
+        if (!entry) {
+          throw new experimental_PluginRpcRefusal({
+            code: "forbidden",
+            message: `Library "${args.libraryId}" is not bound to this target.`,
+          });
+        }
       }
     }
 
@@ -602,18 +612,14 @@ export function createSkillCribRpcHandlers(
       }
 
       if (input.disable) {
-        const { binding, affectedLibraryIds } = await deps.store.disableBinding(target);
-        let invalidatedWorkers = 0;
-        for (const libId of affectedLibraryIds) {
-          invalidatedWorkers += await deps.pool.invalidateLibrary(libId);
-        }
+        const { binding } = await deps.store.disableBinding(target);
         deps.onMutate({
-          tags: invalidatedWorkers > 0 ? [RPC_TAG_STATE, RPC_TAG_WORKERS] : [RPC_TAG_STATE],
+          tags: [RPC_TAG_STATE],
           ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
         });
         return {
           binding: toBindingConfigDto(binding),
-          invalidatedWorkers,
+          invalidatedWorkers: 0,
           warnings: [],
         };
       }
@@ -693,13 +699,8 @@ export function createSkillCribRpcHandlers(
         throw error;
       }
 
-      let invalidatedWorkers = 0;
-      for (const libId of result.affectedLibraryIds) {
-        invalidatedWorkers += await deps.pool.invalidateLibrary(libId);
-      }
-
       deps.onMutate({
-        tags: invalidatedWorkers > 0 ? [RPC_TAG_STATE, RPC_TAG_WORKERS] : [RPC_TAG_STATE],
+        tags: [RPC_TAG_STATE],
         ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
       });
 
@@ -709,7 +710,7 @@ export function createSkillCribRpcHandlers(
 
       return {
         binding: toBindingConfigDto(result.binding),
-        invalidatedWorkers,
+        invalidatedWorkers: 0,
         warnings,
       };
     },
@@ -724,13 +725,9 @@ export function createSkillCribRpcHandlers(
       }
 
       const result = await deps.store.unbind(target, input.library ?? undefined);
-      let invalidatedWorkers = 0;
       if (result.removed) {
-        for (const libId of result.affectedLibraryIds) {
-          invalidatedWorkers += await deps.pool.invalidateLibrary(libId);
-        }
         deps.onMutate({
-          tags: invalidatedWorkers > 0 ? [RPC_TAG_STATE, RPC_TAG_WORKERS] : [RPC_TAG_STATE],
+          tags: [RPC_TAG_STATE],
           ...(target.kind === "thread" ? { threadId: target.id } : { projectId: target.id }),
         });
       }
@@ -738,7 +735,7 @@ export function createSkillCribRpcHandlers(
       return {
         removed: result.removed,
         remaining: result.remaining ? toBindingConfigDto(result.remaining) : null,
-        invalidatedWorkers,
+        invalidatedWorkers: 0,
       };
     },
 

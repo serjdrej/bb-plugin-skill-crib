@@ -103,7 +103,7 @@ function escapeXmlAttribute(value: string): string {
 }
 
 function escapeClosingMentionTag(content: string): string {
-  return content.replace(/<\/skill-crib-mention\s*>/gi, "&lt;/skill-crib-mention&gt;");
+  return content.replace(/<(\/?skill-crib-mention\b)/gi, "&lt;$1");
 }
 
 function formatBoundedResourcesSection(
@@ -208,14 +208,17 @@ export function createSkillMentionProvider(
   function recordRecentSkill(target: MentionItemTarget, record: RecentSkillRecord): void {
     const key = targetCacheKey(target);
     const existing = recentByTarget.get(key) ?? [];
+    const prevMatch = existing.find(
+      (item) => item.libraryId === record.libraryId && item.skillId === record.skillId,
+    );
     const deduped = existing.filter(
       (item) => !(item.libraryId === record.libraryId && item.skillId === record.skillId),
     );
     deduped.unshift({
       libraryId: record.libraryId,
       skillId: record.skillId,
-      title: record.title || record.skillId,
-      description: record.description,
+      title: record.title || prevMatch?.title || record.skillId,
+      description: record.description || prevMatch?.description || "",
     });
     if (deduped.length > MAX_RECENT_PER_TARGET) {
       deduped.length = MAX_RECENT_PER_TARGET;
@@ -274,7 +277,7 @@ export function createSkillMentionProvider(
       return { disabled: true, entries: [] };
     }
 
-    if (resolved && resolved.entries.length > 0) {
+    if (resolved && (resolved.entries.length > 0 || resolved.missingLibraryIds.length > 0)) {
       return { disabled: false, entries: resolved.entries };
     }
 
@@ -316,7 +319,7 @@ export function createSkillMentionProvider(
       throw new Error(`Skill mentions are disabled for this ${decoded.target.kind}.`);
     }
 
-    if (resolved && resolved.entries.length > 0) {
+    if (resolved && (resolved.entries.length > 0 || resolved.missingLibraryIds.length > 0)) {
       const match = resolved.entries.find((entry) => entry.library.id === decoded.libraryId);
       if (!match) {
         throw new Error(

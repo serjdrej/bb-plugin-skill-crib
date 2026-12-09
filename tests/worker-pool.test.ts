@@ -386,4 +386,37 @@ describe("WorkerPool and SkillCribWorker", () => {
       tracker.dispose();
     }
   });
+
+  it("transparently retries an in-flight callTool once when invalidateLibrary closes its worker", async () => {
+    const tracker = experimental_trackChildProcesses();
+    const log = makeSilentLogger();
+    const pool = new WorkerPool({
+      settings: { ...DEFAULT_RUNTIME_SETTINGS, requestTimeoutMs: 4_000, startupTimeoutMs: 4_000 },
+      log,
+      buildInvocation: createFakeInvocationBuilder(),
+    });
+
+    try {
+      const profile = makeProfile({ libraryId: "reindexed", libraryPath: "/srv/reindexed" });
+      const warmup = await pool.callTool(profile, "search_skills", { query: "warmup" });
+      const pid1 = JSON.parse(warmup.content[0]!.text)._debug.pid as number;
+
+      // Start an in-flight call, then immediately invalidate the library (simulating ops_index / restart)
+      const slowCall = pool.callTool(profile, "search_skills", { query: "slow:120" });
+      const closed = await pool.invalidateLibrary("reindexed");
+      expect(closed).toBe(1);
+
+      const res = await slowCall;
+      expect(res.isError).toBe(false);
+      const pid2 = JSON.parse(res.content[0]!.text)._debug.pid as number;
+      expect(pid2).not.toBe(pid1);
+
+      await pool.dispose();
+      await tracker.waitForExit();
+      expect(tracker.running()).toHaveLength(0);
+    } finally {
+      await pool.dispose();
+      tracker.dispose();
+    }
+  });
 });

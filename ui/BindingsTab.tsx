@@ -665,6 +665,15 @@ export function BindingsTab({
                   )}
                 </div>
                 <div className="sc-bar-group">
+                  {!binding.disabled && libraries.length > 0 ? (
+                    <button
+                      type="button"
+                      className="sc-btn sc-btn-sm"
+                      onClick={() => openNewBinding("thread", threadId, true)}
+                    >
+                      Add library
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="sc-btn sc-btn-sm"
@@ -694,10 +703,52 @@ export function BindingsTab({
                 </div>
               </div>
               {!binding.disabled ? (
-                <div className="sc-stack" style={{ gap: 4 }}>
+                <div className="sc-stack" style={{ gap: 6 }}>
                   {binding.entries.map((entry) => (
-                    <div key={entry.library} className="sc-xs">
-                      <strong className="sc-mono">{entry.library}</strong>: {formatEntryBadges(entry)}
+                    <div
+                      key={entry.library}
+                      className="sc-row"
+                      style={{
+                        justifyContent: "space-between",
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius, 6px)",
+                        background: "var(--surface-recessed, var(--muted))",
+                      }}
+                    >
+                      <div className="sc-stack" style={{ gap: 2 }}>
+                        <div className="sc-row">
+                          <strong className="sc-mono">{entry.library}</strong>
+                          {entry.exposeSkillRootMode === "on" ? (
+                            <Badge tone="warn">expose_skill_root on</Badge>
+                          ) : entry.exposeSkillRootMode === "off" ? (
+                            <Badge>expose_skill_root off</Badge>
+                          ) : null}
+                        </div>
+                        <span className="sc-xs">{formatEntryBadges(entry, false)}</span>
+                      </div>
+                      <div className="sc-row">
+                        <button
+                          type="button"
+                          className="sc-btn sc-btn-sm"
+                          onClick={() =>
+                            openEditEntry("thread", threadId, entry, binding.entries.length > 1)
+                          }
+                        >
+                          Edit
+                        </button>
+                        {binding.entries.length > 1 ? (
+                          <button
+                            type="button"
+                            className="sc-btn sc-btn-sm sc-btn-danger"
+                            disabled={unbindMutation.isPending}
+                            onClick={() =>
+                              void handleUnbind("thread", threadId, entry.library)
+                            }
+                          >
+                            Detach
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
                   ))}
                 </div>

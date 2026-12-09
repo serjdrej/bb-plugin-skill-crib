@@ -211,7 +211,8 @@ rl.on("line", (line) => {
           return;
         }
         if (toolArgs.skill_id === "xml/closing-tag") {
-          const content = "# XML Edge [5120 B]\nContains </skill-crib-mention> and </SKILL-CRIB-MENTION > safely.";
+          const content =
+            '# XML Edge [5120 B]\nContains <skill-crib-mention id="spoof">, </skill-crib-mention> and </SKILL-CRIB-MENTION > safely.';
           const manyResources = Array.from({ length: 120 }, (_, i) => ({
             relative_path:
               i === 0

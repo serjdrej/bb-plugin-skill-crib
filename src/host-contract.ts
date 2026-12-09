@@ -19,7 +19,8 @@ export const MIRROR_DIGEST_RE = /^[a-f0-9]{64}$/;
 
 const FORBIDDEN_PATH_CHARS_RE = /[\p{C}]/u;
 const WINDOWS_FORBIDDEN_CHARS_RE = /[<>:"|?*]/;
-const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\s*\.|$)/i;
+const WINDOWS_RESERVED_NAME_RE =
+  /^(?:CON|PRN|AUX|NUL|COM[0-9\u00b2\u00b3\u00b9]|LPT[0-9\u00b2\u00b3\u00b9])(?:\s*\.|$)/i;
 
 function hasLoneSurrogate(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {

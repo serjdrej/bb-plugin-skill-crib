@@ -4,7 +4,9 @@ import { join, resolve } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSkillCribPlugin } from "../server.js";
+import { runSmartDoctor } from "../src/health.js";
 import type { InvocationBuilder } from "../src/pool.js";
+import { ConfigStore } from "../src/store.js";
 import { RPC_TAG_DRIFT } from "../src/rpc-contract.js";
 import {
   buildServeArgs,
@@ -708,5 +710,56 @@ describe("Phase 2.1 (catalog + smart Global doctor) and Phase 3 (scheduled drift
     } finally {
       await harness.lifecycle.dispose();
     }
+  });
+
+  it("marks smart Global doctor unhealthy + timedOut when total deadline budget is exhausted across libraries", async () => {
+    const { bb } = createFakePluginHost({
+      pluginId: "skill-crib",
+      agentSkillIds: ["skill-crib"],
+    });
+    const store = new ConfigStore(bb.storage.kv, { warn: () => {} });
+    await store.hydrate();
+    await store.upsertLibrary({ id: "lib-a", path: "/srv/lib-a" });
+    await store.upsertLibrary({ id: "lib-b", path: "/srv/lib-b" });
+
+    let profiledCalls = 0;
+    const report = await runSmartDoctor(
+      {
+        store,
+        getSettings: () => ({ ...DEFAULT_RUNTIME_SETTINGS, stateHome: "/nonexistent-sc-state" }),
+        runCommand: async (inv) => {
+          const isProfiled = inv.args.some((a) => a.startsWith("--library="));
+          if (!isProfiled) {
+            await new Promise((r) => setTimeout(r, 40));
+            return makeOneShot({
+              exitCode: 0,
+              stdout: JSON.stringify({
+                schema_version: 1,
+                healthy: true,
+                findings: [],
+                input_errors: [],
+              }),
+            });
+          }
+          profiledCalls += 1;
+          await new Promise((r) => setTimeout(r, 40));
+          return makeOneShot({
+            exitCode: 0,
+            stdout: JSON.stringify({
+              schema_version: 1,
+              healthy: true,
+              findings: [],
+              input_errors: [],
+            }),
+          });
+        },
+      },
+      { timeoutMs: 25 },
+    );
+
+    expect(profiledCalls).toBe(0);
+    expect(report.timedOut).toBe(true);
+    expect(report.healthy).toBe(false);
+    expect(report.exitCode).toBe(5);
   });
 });

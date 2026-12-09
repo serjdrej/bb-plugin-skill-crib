@@ -461,8 +461,15 @@ export function createSkillCribHostEntry(options?: { platform?: NodeJS.Platform 
 
             assertNotAborted(context.signal, context.lifecycle.signal);
 
-            // If a crashed prior attempt left an unverified directory at `revDir`, clean it first.
-            if (existsSync(revDir)) {
+            // If a crashed prior attempt left an unverified entry (even a dangling symlink) at `revDir`, clean it first.
+            let revDirPresent = false;
+            try {
+              lstatSync(revDir);
+              revDirPresent = true;
+            } catch {
+              revDirPresent = false;
+            }
+            if (revDirPresent) {
               const verified = readMeta(mPath);
               if (
                 verified &&

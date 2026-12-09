@@ -8,7 +8,7 @@ import {
   makePluginAgentConfigurationContext,
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSkillCribPlugin } from "../server.js";
 import { SKILL_CRIB_BASE_INSTRUCTIONS } from "../src/instructions.js";
 import { buildServeArgs, type OneShotResult } from "../src/runner.js";
@@ -300,10 +300,10 @@ describe("bb-plugin-skill-crib end-to-end via createFakePluginHost", () => {
       await harness.behavior.emitThreadEvent("thread.deleted", {
         thread: makeThreadResponse({ id: "thr_local", projectId: "proj_1" }),
       });
-      // Give async fire-and-forget cleanup one tick
-      await new Promise((r) => setTimeout(r, 20));
-      const afterDeleteConfig = await harness.behavior.resolveAgentConfiguration(localCtx);
-      expect(afterDeleteConfig.tools).toHaveLength(3); // Back to project binding!
+      await vi.waitFor(async () => {
+        const afterDeleteConfig = await harness.behavior.resolveAgentConfiguration(localCtx);
+        expect(afterDeleteConfig.tools).toHaveLength(3); // Back to project binding!
+      });
 
       // 4) Status --ping and restart CLI
       const statusRes = await harness.behavior.runCli(["status", "--ping", "--json"]);
@@ -432,8 +432,10 @@ describe("bb-plugin-skill-crib end-to-end via createFakePluginHost", () => {
 
       // Change stateHome setting -> triggers settings.onChange -> pool resets workers!
       await harness.behavior.setSettings({ stateHome: "/tmp/alt-skill-crib-home" });
-      // Allow async pool invalidation to settle
-      await new Promise((r) => setTimeout(r, 50));
+      await vi.waitFor(async () => {
+        const st = await harness.behavior.runCli(["status", "--json"]);
+        expect(JSON.parse(st.stdout).workers).toHaveLength(0);
+      });
 
       const r2 = (await harness.behavior.callAgentTool(
         "search_skills",

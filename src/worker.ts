@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { CommandInvocation } from "./runner.js";
-import type { SkillCribToolName } from "./schema.js";
+import { PLUGIN_VERSION, type SkillCribToolName } from "./schema.js";
 
 const MCP_PROTOCOL_VERSION = "2025-11-25";
 const MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024; // 16 MiB
@@ -188,7 +188,7 @@ export class SkillCribWorker {
         capabilities: {},
         clientInfo: {
           name: "bb-plugin-skill-crib",
-          version: "0.1.0",
+          version: PLUGIN_VERSION,
         },
       },
       timeoutMs,

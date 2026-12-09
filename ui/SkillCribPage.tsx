@@ -73,6 +73,8 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
             <button
               type="button"
               role="tab"
+              id="sc-tab-libraries"
+              aria-controls="sc-panel-libraries"
               aria-selected={tab === "libraries"}
               className="sc-tab"
               onClick={() => switchTab("libraries")}
@@ -83,6 +85,8 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
             <button
               type="button"
               role="tab"
+              id="sc-tab-bindings"
+              aria-controls="sc-panel-bindings"
               aria-selected={tab === "bindings"}
               className="sc-tab"
               onClick={() => switchTab("bindings")}
@@ -93,6 +97,8 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
             <button
               type="button"
               role="tab"
+              id="sc-tab-explorer"
+              aria-controls="sc-panel-explorer"
               aria-selected={tab === "explorer"}
               className="sc-tab"
               onClick={() => switchTab("explorer")}
@@ -102,6 +108,8 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
             <button
               type="button"
               role="tab"
+              id="sc-tab-workers"
+              aria-controls="sc-panel-workers"
               aria-selected={tab === "workers"}
               className="sc-tab"
               onClick={() => switchTab("workers")}
@@ -119,7 +127,7 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
         ) : overview.isLoading && !data ? (
           <div className="sc-subtle">Loading Skill Crib…</div>
         ) : data ? (
-          <>
+          <div role="tabpanel" id={`sc-panel-${tab}`} aria-labelledby={`sc-tab-${tab}`}>
             {tab === "libraries" ? (
               <LibrariesTab
                 libraries={data.libraries}
@@ -163,7 +171,7 @@ export default function SkillCribPage({ subPath }: PluginNavPanelProps) {
                 onRefresh={() => void overview.refetch()}
               />
             ) : null}
-          </>
+          </div>
         ) : null}
       </div>
     </div>

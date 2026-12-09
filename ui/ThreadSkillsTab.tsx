@@ -83,7 +83,7 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
   const resolved = resolvedQuery.data;
   const allLibraries = overviewQuery.data?.libraries ?? [];
 
-  // Libraries searchable in this tab: bound libraries when bound, all registered libraries when unbound.
+  // Libraries searchable in this tab: bound libraries when bound, none when disabled or all bound libraries are missing, all registered libraries when unbound.
   const searchableLibraries = useMemo(() => {
     if (resolved?.disabled) return [];
     if (resolved && resolved.entries.length > 0) {
@@ -91,6 +91,9 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
         id: e.libraryId,
         scopes: e.scopes,
       }));
+    }
+    if (resolved && resolved.missingLibraryIds.length > 0) {
+      return [];
     }
     return allLibraries.map((l) => ({
       id: l.id,
@@ -389,19 +392,50 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
     }
   }
 
+  function prefillOverrideScopes(libraryId: string) {
+    const threadEntry = resolved?.threadBinding?.entries.find((e) => e.library === libraryId);
+    if (threadEntry) {
+      setOverrideScopesText(
+        threadEntry.scopesMode === "override" && threadEntry.scopes
+          ? threadEntry.scopes.join(", ")
+          : "",
+      );
+      return;
+    }
+    const resolvedEntry = resolved?.entries.find((e) => e.libraryId === libraryId);
+    setOverrideScopesText(resolvedEntry?.scopes ? resolvedEntry.scopes.join(", ") : "");
+  }
+
   async function handleSaveOverride() {
     if (!overrideLibraryId) {
       toast.error("Select a library for the thread override.");
       return;
     }
     const parsedScopes = parseTokenList(overrideScopesText);
+    const existingThread = resolved?.threadBinding;
+    const existingEntry = existingThread?.entries.find((e) => e.library === overrideLibraryId);
+    const preserveOthers = Boolean(
+      existingThread && !existingThread.disabled && existingThread.entries.length > 0,
+    );
     try {
       await bindMutation.mutate({
         targetKind: "thread",
         targetId: threadId,
         library: overrideLibraryId,
+        append: preserveOthers,
         scopesMode: parsedScopes.length > 0 ? "override" : "inherit",
         scopes: parsedScopes.length > 0 ? parsedScopes : null,
+        ...(existingEntry
+          ? {
+              aliasesMode: existingEntry.aliasesMode,
+              aliases: existingEntry.aliases,
+              lexiconsMode: existingEntry.lexiconsMode,
+              lexicons: existingEntry.lexicons,
+              instructionsNoteMode: existingEntry.instructionsNoteMode,
+              instructionsNote: existingEntry.instructionsNote,
+              exposeSkillRootMode: existingEntry.exposeSkillRootMode,
+            }
+          : {}),
       });
       setOverrideOpen(false);
       toast.success(`Updated thread skill override (${overrideLibraryId})`);
@@ -481,12 +515,31 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
             <button
               type="button"
               className="sc-btn sc-btn-sm"
-              onClick={() => setOverrideOpen((prev) => !prev)}
+              onClick={() => {
+                setOverrideOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    const targetLib = overrideLibraryId || selectedLibraryId || allLibraries[0]?.id || "";
+                    if (targetLib) {
+                      setOverrideLibraryId(targetLib);
+                      prefillOverrideScopes(targetLib);
+                    }
+                  }
+                  return next;
+                });
+              }}
             >
               {overrideOpen ? "Close override" : "Override scopes"}
             </button>
           ) : null}
         </div>
+
+        {resolved && resolved.missingLibraryIds.length > 0 ? (
+          <div className="sc-alert sc-xs">
+            Missing bound library(ies): {resolved.missingLibraryIds.join(", ")}. Re-register them or
+            update bindings.
+          </div>
+        ) : null}
 
         {overrideOpen ? (
           <div className="sc-card" style={{ padding: "8px 10px" }}>
@@ -494,7 +547,10 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
               <span className="sc-label">Library</span>
               <SelectField
                 value={overrideLibraryId}
-                onValueChange={setOverrideLibraryId}
+                onValueChange={(nextLib) => {
+                  setOverrideLibraryId(nextLib);
+                  prefillOverrideScopes(nextLib);
+                }}
                 options={allLibraries.map((lib) => ({ value: lib.id, label: lib.id }))}
                 ariaLabel="Override library"
               />

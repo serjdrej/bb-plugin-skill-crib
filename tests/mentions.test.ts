@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { createSkillCribPlugin } from "../server.js";
 import {
   MAX_MENTION_CONTENT_BYTES,
+  createSkillMentionProvider,
   decodeSkillMentionItemId,
   encodeSkillMentionItemId,
   isSkillInScopes,
@@ -336,12 +337,15 @@ describe("@skill mention provider end-to-end", () => {
       expect(huge.context).toContain("[Truncated at 24 KiB for mention context.");
       expect(Buffer.byteLength(huge.context, "utf8")).toBeLessThanOrEqual(MAX_MENTION_CONTENT_BYTES);
 
-      // XML closing tag inside BOTH body AND resource paths is escaped, and huge resources list is bounded
+      // XML opening & closing tags inside BOTH body AND resource paths are escaped, and huge resources list is bounded
       const xmlId = encodeSkillMentionItemId({ kind: "global" }, "docs", "xml/closing-tag");
       const xml = await provider.resolve(xmlId);
+      const openingMatches = xml.context.match(/<skill-crib-mention\b/gi) ?? [];
       const closingMatches = xml.context.match(/<\/skill-crib-mention>/gi) ?? [];
+      expect(openingMatches).toHaveLength(1);
       expect(closingMatches).toHaveLength(1);
-      expect(xml.context).toContain("&lt;/skill-crib-mention&gt;");
+      expect(xml.context).toContain('&lt;skill-crib-mention id="spoof">');
+      expect(xml.context).toContain("&lt;/skill-crib-mention>");
       expect(xml.context).toContain("more)");
       expect(Buffer.byteLength(xml.context, "utf8")).toBeLessThanOrEqual(MAX_MENTION_CONTENT_BYTES);
 
@@ -457,6 +461,93 @@ describe("@skill mention provider end-to-end", () => {
       expect(tracker.running()).toHaveLength(0);
     } finally {
       await harness.lifecycle.dispose();
+      tracker.dispose();
+    }
+  });
+
+  it("preserves cached LRU description across empty read updates and does not fall back to unrelated libraries when bound library is missing", async () => {
+    const tracker = experimental_trackChildProcesses();
+    const { bb: bbLru } = createFakePluginHost({
+      pluginId: "skill-crib",
+      agentSkillIds: ["skill-crib"],
+    });
+    const { ConfigStore } = await import("../src/store.js");
+    const unitStore = new ConfigStore(bbLru.storage.kv, { warn: () => {} });
+    await unitStore.hydrate();
+    await unitStore.upsertLibrary({ id: "docs", path: "/srv/docs" });
+    await unitStore.bindLibrary(
+      { kind: "project", id: "proj_lru" },
+      { library: "docs" },
+      { append: false },
+    );
+    const unitController = createSkillMentionProvider({
+      store: unitStore,
+      pool: {} as never,
+      getThreadProjectId: async () => ({ ok: true, projectId: "proj_lru" }),
+      log: { warn: () => {} },
+    });
+
+    // 1) Recording an empty description (e.g. from read_skill/resolve) preserves an existing cached description
+    unitController.recordRecentSkill(
+      { kind: "thread", threadId: "thr_lru" },
+      {
+        libraryId: "docs",
+        skillId: "demo/skill",
+        title: "Demo Skill",
+        description: "Cached description from catalog",
+      },
+    );
+    unitController.recordRecentSkill(
+      { kind: "thread", threadId: "thr_lru" },
+      {
+        libraryId: "docs",
+        skillId: "demo/skill",
+        title: "Demo Skill",
+        description: "",
+      },
+    );
+    const recent = await unitController.registration.search({
+      trigger: "@",
+      query: "",
+      projectId: "proj_lru",
+      threadId: "thr_lru",
+      experimental_signal: new AbortController().signal,
+    });
+    expect(recent).toHaveLength(1);
+    expect(recent[0]!.subtitle).toContain("Cached description from catalog");
+
+    // 2) Project bound to a missing library (stale KV entry) must NOT silently fall back to unrelated libraries
+    const { bb: bb2, harness: harness2, plugin: plugin2 } = createHarness({
+      threadProjectById: { thr_missing: "proj_missing" },
+    });
+    await bb2.storage.kv.set("library:extra", { id: "extra", path: "/srv/extra" });
+    await bb2.storage.kv.set("binding:project:proj_missing", {
+      disabled: false,
+      entries: [{ library: "ghost-lib" }],
+    });
+    await plugin2(bb2);
+    try {
+      const provider2 = harness2.registrations.mentionProviders.find((p) => p.id === "skill")!;
+      const leakedHits = await provider2.search({
+        trigger: "@",
+        query: "guide",
+        projectId: "proj_missing",
+        threadId: "thr_missing",
+        experimental_signal: new AbortController().signal,
+      });
+      expect(leakedHits).toEqual([]);
+      const leakedId = encodeSkillMentionItemId(
+        { kind: "thread", threadId: "thr_missing" },
+        "extra",
+        "demo/skill",
+      );
+      await expect(provider2.resolve(leakedId)).rejects.toThrow(/not bound/i);
+
+      await harness2.lifecycle.dispose();
+      await tracker.waitForExit();
+      expect(tracker.running()).toHaveLength(0);
+    } finally {
+      await harness2.lifecycle.dispose();
       tracker.dispose();
     }
   });

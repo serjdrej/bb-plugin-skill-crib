@@ -2,7 +2,11 @@
 import { cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, describe, expect, it } from "vitest";
-import { skillCribRpc } from "../src/rpc-contract.js";
+import {
+  skillCribRpc,
+  type BindingConfigDto,
+  type LibraryDto,
+} from "../src/rpc-contract.js";
 import { THREAD_SKILLS_TAB } from "../ui/tab-ref.js";
 
 afterEach(() => {
@@ -51,7 +55,7 @@ function makeOverviewFixture() {
         existsOnDisk: true,
         bindingCount: 2,
       },
-    ],
+    ] as LibraryDto[],
     projectBindings: [
       {
         projectId: "proj_live",
@@ -96,7 +100,7 @@ function makeOverviewFixture() {
         },
       },
     ],
-    threadBindings: [],
+    threadBindings: [] as Array<{ threadId: string; binding: BindingConfigDto }>,
     workers: [
       {
         profileKey: "k1",
@@ -743,5 +747,256 @@ describe("bb-plugin-skill-crib frontend app slots", () => {
       expect(workersSlot.getByText(/No mirrored skills cached on this host/i)).toBeTruthy();
     });
     workersSlot.lifecycle.unmount();
+  });
+
+  it("preserves existing multi-library thread overrides, surfaces missingLibraryIds, renders thread Edit/Detach, and exposes ARIA", async () => {
+    const app = await loadPluginApp(() => import("../app.js"));
+    const navPanel = app.navPanels[0]!;
+    const section = app.threadInfoSections[0]!;
+    const threadTab = app.tabs[0]!;
+    const fixture = makeOverviewFixture();
+    fixture.libraries.push({
+      id: "design",
+      path: "/srv/design",
+      hostId: null,
+      description: "Design skills",
+      defaultScopes: ["core"],
+      defaultAliases: null,
+      defaultLexicons: [],
+      defaultInstructionsNote: null,
+      defaultExposeSkillRoot: false,
+      sourcesPath: null,
+      existsOnDisk: true,
+      bindingCount: 1,
+    });
+    fixture.threadBindings = [
+      {
+        threadId: "thr_override_1",
+        binding: {
+          disabled: false,
+          entries: [
+            {
+              library: "legal",
+              scopesMode: "override" as const,
+              scopes: ["ru/contracts"],
+              aliasesMode: "override" as const,
+              aliases: "/srv/legal/custom-aliases.json",
+              lexiconsMode: "inherit" as const,
+              lexicons: null,
+              instructionsNoteMode: "override" as const,
+              instructionsNote: "Preserve me.",
+              exposeSkillRootMode: "on" as const,
+              exposeSkillRoot: true,
+            },
+            {
+              library: "design",
+              scopesMode: "inherit" as const,
+              scopes: null,
+              aliasesMode: "inherit" as const,
+              aliases: null,
+              lexiconsMode: "inherit" as const,
+              lexicons: null,
+              instructionsNoteMode: "inherit" as const,
+              instructionsNote: null,
+              exposeSkillRootMode: "inherit" as const,
+              exposeSkillRoot: false,
+            },
+          ],
+        },
+      },
+    ];
+
+    // 1) SkillCribPage links tabs to role="tabpanel" and Refresh buttons have aria-label="Refresh"
+    const libSlot = renderSlot(
+      navPanel,
+      { subPath: "" },
+      {
+        experimental_rpcContract: skillCribRpc,
+        rpc: { overview: async () => fixture } as never,
+      },
+    );
+    await waitFor(() => {
+      const panel = libSlot.getByRole("tabpanel");
+      expect(panel.getAttribute("aria-labelledby")).toBe("sc-tab-libraries");
+      expect(libSlot.getByLabelText("Refresh")).toBeTruthy();
+    });
+    libSlot.lifecycle.unmount();
+
+    // 2) BindingsTab renders Add library, Edit, and Detach controls on Thread overrides
+    const bindSlot = renderSlot(
+      navPanel,
+      { subPath: "bindings" },
+      {
+        experimental_rpcContract: skillCribRpc,
+        rpc: { overview: async () => fixture } as never,
+        sdk: { projects: { list: async () => [] } },
+      },
+    );
+    await waitFor(() => {
+      expect(bindSlot.getByText("thr_override_1")).toBeTruthy();
+      expect(bindSlot.getAllByText("Add library").length).toBeGreaterThanOrEqual(2);
+      expect(bindSlot.getAllByText("Edit").length).toBeGreaterThanOrEqual(2);
+      expect(bindSlot.getAllByText("Detach").length).toBeGreaterThanOrEqual(2);
+    });
+    bindSlot.lifecycle.unmount();
+
+    // 3) ThreadSkillsTab Override scopes pre-fills scopes, passes append: true, and preserves existing entry fields
+    const bindPayloads: Array<Record<string, unknown>> = [];
+    const tabSlot = renderSlot(
+      threadTab as never,
+      { threadId: "thr_override_1", environment: null, params: null },
+      {
+        tabVisible: true,
+        context: { threadId: "thr_override_1", projectId: "proj_live" },
+        experimental_rpcContract: skillCribRpc,
+        rpc: {
+          overview: async () => fixture,
+          binding_resolve: async () => ({
+            projectId: "proj_live",
+            threadId: "thr_override_1",
+            bound: true,
+            source: "thread" as const,
+            defaultAccessMode: "explicit" as const,
+            targetId: "thr_override_1",
+            disabled: false,
+            missingLibraryIds: [],
+            tools: ["search_skills", "read_skill", "read_skill_resource"],
+            skills: ["skill-crib"],
+            instructions: "Use skills.",
+            entries: [
+              {
+                libraryId: "legal",
+                path: "/srv/legal",
+                scopes: ["ru/contracts"],
+                aliases: "/srv/legal/custom-aliases.json",
+                lexicons: ["ru"],
+                instructionsNote: "Preserve me.",
+                exposeSkillRootRequested: true,
+                effectiveExposeSkillRoot: true,
+                skillRootMode: "local" as const,
+                libraryHostId: "host_server",
+                threadHostId: "host_server",
+              },
+            ],
+            threadBinding: fixture.threadBindings[0]!.binding,
+            projectBinding: null,
+          }),
+          skills_catalog: async () => ({
+            libraryId: "legal",
+            skills: [],
+            unavailableSkillIds: [],
+            scopePrefixes: [],
+            fetchedAt: Date.now(),
+            degradedReason: null,
+            unsupportedVersion: false,
+          }),
+          binding_bind: async (input: Record<string, unknown>) => {
+            bindPayloads.push(input);
+            return {
+              targetKind: "thread",
+              targetId: "thr_override_1",
+              binding: fixture.threadBindings[0]!.binding,
+              invalidatedWorkers: 0,
+              warnings: [],
+            };
+          },
+        } as never,
+      },
+    );
+    await waitFor(() => {
+      expect(tabSlot.getByText("Override scopes")).toBeTruthy();
+    });
+    fireEvent.click(tabSlot.getByText("Override scopes"));
+    const scopeInput = (await waitFor(() =>
+      tabSlot.getByPlaceholderText("Leave blank to inherit library default scopes"),
+    )) as HTMLInputElement;
+    expect(scopeInput.value).toBe("ru/contracts");
+
+    fireEvent.change(scopeInput, { target: { value: "ru/contracts, ru/tax" } });
+    fireEvent.click(tabSlot.getByText("Save override"));
+    await waitFor(() => {
+      expect(bindPayloads).toHaveLength(1);
+    });
+    expect(bindPayloads[0]).toMatchObject({
+      targetKind: "thread",
+      targetId: "thr_override_1",
+      library: "legal",
+      append: true,
+      scopesMode: "override",
+      scopes: ["ru/contracts", "ru/tax"],
+      aliasesMode: "override",
+      aliases: "/srv/legal/custom-aliases.json",
+      instructionsNoteMode: "override",
+      instructionsNote: "Preserve me.",
+      exposeSkillRootMode: "on",
+    });
+    tabSlot.lifecycle.unmount();
+
+    // 4) ThreadInfoSection & ThreadSkillsTab show explicit warning for missingLibraryIds instead of hiding or falling back
+    const missingSection = renderSlot(
+      section,
+      { threadId: "thr_miss", projectId: "proj_miss", environment: null },
+      {
+        experimental_rpcContract: skillCribRpc,
+        rpc: {
+          binding_resolve: async () => ({
+            projectId: "proj_miss",
+            threadId: "thr_miss",
+            bound: false,
+            source: "project" as const,
+            defaultAccessMode: "explicit" as const,
+            targetId: "proj_miss",
+            disabled: false,
+            missingLibraryIds: ["ghost-lib"],
+            tools: [],
+            skills: [],
+            instructions: null,
+            entries: [],
+            threadBinding: null,
+            projectBinding: null,
+          }),
+        } as never,
+      },
+    );
+    await waitFor(() => {
+      expect(missingSection.getByText("ghost-lib")).toBeTruthy();
+      expect(missingSection.getByText("missing bound library")).toBeTruthy();
+    });
+    missingSection.lifecycle.unmount();
+
+    const missingTab = renderSlot(
+      threadTab as never,
+      { threadId: "thr_miss", environment: null, params: null },
+      {
+        tabVisible: true,
+        context: { threadId: "thr_miss", projectId: "proj_miss" },
+        experimental_rpcContract: skillCribRpc,
+        rpc: {
+          overview: async () => fixture,
+          binding_resolve: async () => ({
+            projectId: "proj_miss",
+            threadId: "thr_miss",
+            bound: false,
+            source: "project" as const,
+            defaultAccessMode: "explicit" as const,
+            targetId: "proj_miss",
+            disabled: false,
+            missingLibraryIds: ["ghost-lib"],
+            tools: [],
+            skills: [],
+            instructions: null,
+            entries: [],
+            threadBinding: null,
+            projectBinding: null,
+          }),
+        } as never,
+      },
+    );
+    await waitFor(() => {
+      expect(missingTab.getByText(/Missing bound library\(ies\): ghost-lib/i)).toBeTruthy();
+    });
+    // Must NOT fall back to searching unrelated libraries (`legal`/`design`)
+    expect(missingTab.queryByPlaceholderText(/Search skills/i)).toBeNull();
+    missingTab.lifecycle.unmount();
   });
 });

@@ -219,7 +219,7 @@ export class RemoteSkillMirror {
         },
       );
 
-      if (checkRes.exists && checkRes.path) {
+      if (checkRes.exists && checkRes.path && this.isGenCurrent(args.hostId, args.libraryId, genSnap)) {
         this.storeCache(
           cacheKey,
           {

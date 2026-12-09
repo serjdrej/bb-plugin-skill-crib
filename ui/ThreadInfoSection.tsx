@@ -24,7 +24,8 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
   });
 
   const data = query.data;
-  if (!data || (!data.bound && !data.disabled)) {
+  const hasMissing = (data?.missingLibraryIds.length ?? 0) > 0;
+  if (!data || (!data.bound && !data.disabled && !hasMissing)) {
     return null;
   }
 
@@ -62,7 +63,7 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
   return (
     <InfoSection
       label="Skills"
-      count={data.entries.length}
+      count={data.entries.length + data.missingLibraryIds.length}
       trailing={
         <div className="sc-row" style={{ gap: 4 }}>
           <button type="button" className="sc-info-action" onClick={openSkillsTab}>
@@ -79,9 +80,25 @@ export default function ThreadInfoSection({ threadId, projectId }: ExperimentalT
       }
     >
       <InfoList
-        items={data.entries}
-        getKey={(entry) => entry.libraryId}
-        renderItem={(entry) => {
+        items={[
+          ...data.entries.map((entry) => ({ kind: "entry" as const, entry })),
+          ...data.missingLibraryIds.map((libraryId) => ({ kind: "missing" as const, libraryId })),
+        ]}
+        getKey={(item) =>
+          item.kind === "entry" ? `entry:${item.entry.libraryId}` : `missing:${item.libraryId}`
+        }
+        renderItem={(item) => {
+          if (item.kind === "missing") {
+            return (
+              <InfoListRow
+                leading={<HostIcon name="AlertTriangle" className="w-3 h-3" />}
+                name={item.libraryId}
+                context="missing bound library"
+                onSelect={() => navigate.toPluginPanel("skills", { subPath: "bindings" })}
+              />
+            );
+          }
+          const entry = item.entry;
           const scopeLabel = entry.scopes ? entry.scopes.join(", ") : "all skills";
           const rootSuffix =
             entry.skillRootMode === "mirrored"

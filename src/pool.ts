@@ -264,6 +264,7 @@ export class WorkerPool {
             !signal?.aborted &&
             error instanceof WorkerError &&
             (error.kind === "crashed" ||
+              error.kind === "closed" ||
               (error.beforeWrite &&
                 (error.kind === "timeout" || error.kind === "protocol")));
 

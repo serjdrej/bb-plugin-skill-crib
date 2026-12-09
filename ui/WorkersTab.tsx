@@ -246,6 +246,7 @@ export function WorkersTab({
               disabled={isFetching}
               onClick={onRefresh}
               title="Refresh"
+              aria-label="Refresh"
             >
               <HostIcon name="RotateCcw" className="w-3.5 h-3.5" />
             </button>

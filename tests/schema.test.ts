@@ -1,7 +1,11 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  MAX_INSTRUCTIONS_CHARS,
+  buildDynamicInstructions,
+} from "../src/instructions.js";
 import {
   buildServeArgs,
   buildSkillCribInvocation,
@@ -9,6 +13,7 @@ import {
 } from "../src/runner.js";
 import {
   DEFAULT_RUNTIME_SETTINGS,
+  PLUGIN_VERSION,
   SKILL_CRIB_TOOL_NAMES,
   buildAdvertisedToolParameters,
   hasLoneSurrogate,
@@ -203,5 +208,42 @@ describe("schema validation matching skill-crib contracts", () => {
     writeFileSync(join(stateHome, "config.json"), JSON.stringify({ libraries: [] }), "utf8");
     const bad = discoverRegisteredLibraries({ ...DEFAULT_RUNTIME_SETTINGS, stateHome });
     expect(bad.error).toContain("valid libraries object");
+  });
+
+  it("keeps PLUGIN_VERSION synced with package.json and truncates instructions on surrogate-safe boundaries", () => {
+    const pkg = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, "..", "package.json"), "utf8"),
+    ) as { version: string };
+    expect(PLUGIN_VERSION).toBe(pkg.version);
+
+    // Construct multi-library instructions whose boundary at MAX_INSTRUCTIONS_CHARS falls mid-surrogate-pair
+    const emojiChunk = "🚀".repeat(120); // 240 UTF-16 code units, all surrogate pairs
+    const entries = Array.from({ length: 160 }, (_, idx) => ({
+      library: {
+        id: `lib-${String(idx).padStart(3, "0")}`,
+        path: `/srv/lib-${idx}`,
+        description: idx === 0 ? "a" : emojiChunk,
+      },
+      scopes: null,
+      aliases: null,
+      lexicons: [] as string[],
+      instructionsNote: null,
+      exposeSkillRootRequested: false,
+    }));
+
+    // Try both parities (0 and 1 extra char on entry 0) to guarantee at least one hits a high surrogate exactly at MAX_INSTRUCTIONS_CHARS - 1
+    for (const pad of ["", "x"]) {
+      entries[0]!.library.description = pad;
+      const out = buildDynamicInstructions({
+        disabled: false,
+        source: "project",
+        targetId: "proj_1",
+        entries,
+        missingLibraryIds: [],
+      });
+      expect(out).not.toBeNull();
+      expect(out!.length).toBeLessThanOrEqual(MAX_INSTRUCTIONS_CHARS);
+      expect(hasLoneSurrogate(out!)).toBe(false);
+    }
   });
 });

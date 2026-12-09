@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-skill-crib",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "type": "module",
   "files": [
@@ -13,7 +13,8 @@
     "src",
     "ui",
     "PLUGIN_OVERVIEW.md",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "keywords": [
     "bb-plugin",
@@ -45,7 +46,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "bb plugin build"
+    "build": "bb plugin build",
+    "prepack": "bb plugin build"
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.216",
