@@ -586,7 +586,9 @@ export function createSkillCribPlugin(options?: SkillCribPluginOptions) {
 
     // 2. Synchronous per-session tool/skill selection & parameter schema narrowing.
     bb.agents.configure((context) => {
-      rememberThreadHost(context.thread.id, context.host.id);
+      if (context.host) {
+        rememberThreadHost(context.thread.id, context.host.id);
+      }
       rememberThreadProject(context.thread.id, context.project.id);
 
       const resolved = store.resolveBinding({
