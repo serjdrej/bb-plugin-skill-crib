@@ -105,7 +105,7 @@ describe("schema validation matching skill-crib contracts", () => {
   it("builds uvx and direct invocations and serve argv with --flag=value and rejects leading dashes", () => {
     const uvxInv = buildSkillCribInvocation(DEFAULT_RUNTIME_SETTINGS, ["--version"]);
     expect(uvxInv.command).toBe("uvx");
-    expect(uvxInv.args).toEqual(["--from=skill-crib>=0.2.2,<0.3", "skill-crib", "--version"]);
+    expect(uvxInv.args).toEqual(["--from=skill-crib>=0.2.3,<0.3", "skill-crib", "--version"]);
     expect(uvxInv.env.PYTHONUTF8).toBe("1");
 
     expect(() =>

@@ -334,7 +334,7 @@ export function ExplorerTab({
   if (libraries.length === 0) {
     return (
       <EmptyCard
-        icon="Layers"
+        icon="skill-crib/mark"
         title="No libraries to explore"
         description="Register a skill library in the Libraries tab to search and inspect its skills."
       />

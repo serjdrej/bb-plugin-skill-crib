@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-skill-crib",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "MIT",
   "author": "serjdrej",
   "homepage": "https://github.com/serjdrej/bb-plugin-skill-crib#readme",
@@ -14,6 +14,7 @@
   "type": "module",
   "files": [
     "dist",
+    "assets",
     "skills",
     "screenshots",
     "server.ts",
@@ -41,7 +42,10 @@
     "name": "Skill Crib",
     "description": "Connect local skill-crib libraries to BB with per-project scopes, @skill mentions, explorer UI, pooled workers, and CLI.",
     "branding": {
-      "icon": "Layers"
+      "icon": "./assets/icon.svg",
+      "experimental_icons": {
+        "mark": "./assets/icon.svg"
+      }
     },
     "server": "./server.ts",
     "host": "./host.ts",

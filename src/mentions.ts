@@ -398,7 +398,7 @@ export function createSkillMentionProvider(
               rec.description,
               showLibraryPrefix,
             ),
-            icon: "Layers",
+            icon: "skill-crib/mark",
           });
           if (items.length >= MAX_SEARCH_RESULTS_TOTAL) return items;
         }
@@ -445,7 +445,7 @@ export function createSkillMentionProvider(
                 skill.description,
                 showLibraryPrefix,
               ),
-              icon: "Layers",
+              icon: "skill-crib/mark",
             });
           }
           if (mapped.length > 0) {
@@ -504,7 +504,7 @@ export function createSkillMentionProvider(
                 hit.description,
                 showLibraryPrefix,
               ),
-              icon: "Layers",
+              icon: "skill-crib/mark",
             })),
           };
         }),

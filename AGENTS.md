@@ -1,6 +1,6 @@
 # Contributing to `bb-plugin-skill-crib`
 
-`bb-plugin-skill-crib` is a native BB plugin (`@get-bb/plugin-sdk`) integrating [`skill-crib`](https://github.com/serjdrej/skill-crib) (`>=0.2.2,<0.3`) into BB projects, threads, composer mentions, scheduled drift monitoring, remote execution hosts, and UI.
+`bb-plugin-skill-crib` is a native BB plugin (`@get-bb/plugin-sdk`) integrating [`skill-crib`](https://github.com/serjdrej/skill-crib) (`>=0.2.3,<0.3`, compatible with `>=0.2.2`) into BB projects, threads, composer mentions, scheduled drift monitoring, remote execution hosts, and UI.
 
 ## Core Boundaries
 

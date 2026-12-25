@@ -9,5 +9,5 @@ Attach curated [skill-crib](https://github.com/serjdrej/skill-crib) libraries di
 
 ## Requirements
 
-- `uvx` (from [uv](https://docs.astral.sh/uv/)) or an installed `skill-crib` (`>=0.2.2,<0.3`) binary on the BB server host.
+- `uvx` (from [uv](https://docs.astral.sh/uv/)) or an installed `skill-crib` (`>=0.2.3,<0.3`, compatible with `>=0.2.2`) binary on the BB server host.
 - One or more local skill libraries accessible on the BB server host.

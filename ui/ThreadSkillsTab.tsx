@@ -638,7 +638,7 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
       <div className="sc-panel-body">
         {resolved?.disabled ? (
           <EmptyCard
-            icon="Layers"
+            icon="skill-crib/mark"
             title={
               resolved.source === "project"
                 ? "Skills disabled on this project"
@@ -652,7 +652,7 @@ export default function ThreadSkillsTab({ threadId }: ExperimentalThreadActionTa
           />
         ) : searchableLibraries.length === 0 ? (
           <EmptyCard
-            icon="Layers"
+            icon="skill-crib/mark"
             title="No skill libraries registered"
             description="Add or discover a local skill-crib library in the Skill Crib panel first."
             actions={

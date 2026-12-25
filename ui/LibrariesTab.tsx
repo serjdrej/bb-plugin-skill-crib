@@ -504,7 +504,7 @@ export function LibrariesTab({
 
       {libraries.length === 0 ? (
         <EmptyCard
-          icon="Layers"
+          icon="skill-crib/mark"
           title="No skill libraries registered"
           description="Register a local skill-crib directory on the BB server host, or import existing libraries from ~/.skill-crib/config.json."
           actions={

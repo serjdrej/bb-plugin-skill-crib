@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 
-export const PLUGIN_VERSION = "0.1.2";
+export const PLUGIN_VERSION = "0.1.3";
 export const LIBRARY_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const MAX_INSTRUCTIONS_NOTE_CHARS = 300;
 export const SKILL_CRIB_TOOL_NAMES = [
@@ -326,7 +326,7 @@ export interface PluginRuntimeSettings {
 
 export const DEFAULT_RUNTIME_SETTINGS: PluginRuntimeSettings = {
   command: "uvx",
-  packageSpec: "skill-crib>=0.2.2,<0.3",
+  packageSpec: "skill-crib>=0.2.3,<0.3",
   requestTimeoutMs: 15_000,
   startupTimeoutMs: 25_000,
   workerIdleTtlMs: 600_000,

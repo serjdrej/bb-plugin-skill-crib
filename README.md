@@ -1,6 +1,6 @@
 # bb-plugin-skill-crib
 
-Native BB plugin (`@get-bb/plugin-sdk`) integrating [skill-crib](https://github.com/serjdrej/skill-crib) (`>=0.2.2,<0.3`) into BB projects, threads, composer mentions, scheduled drift monitoring, and UI.
+Native BB plugin (`@get-bb/plugin-sdk`) integrating [skill-crib](https://github.com/serjdrej/skill-crib) (`>=0.2.3,<0.3`, compatible with `>=0.2.2`) into BB projects, threads, composer mentions, scheduled drift monitoring, and UI.
 
 ## Installation
 
@@ -11,10 +11,10 @@ Install from the BB Marketplace (`skill-crib`), npm, or GitHub:
 bb plugin install npm:bb-plugin-skill-crib
 
 # From GitHub release tags
-bb plugin install git:https://github.com/serjdrej/bb-plugin-skill-crib.git@^0.1.2
+bb plugin install git:https://github.com/serjdrej/bb-plugin-skill-crib.git@^0.1.3
 ```
 
-**Requirements on the BB server host:** [`uvx`](https://docs.astral.sh/uv/) (default runner, resolves `skill-crib>=0.2.2,<0.3` automatically) or an installed `skill-crib` (`>=0.2.2,<0.3`) binary, plus one or more local skill libraries.
+**Requirements on the BB server host:** [`uvx`](https://docs.astral.sh/uv/) (default runner, resolves `skill-crib>=0.2.3,<0.3` automatically) or an installed `skill-crib` (`>=0.2.2,<0.3`) binary, plus one or more local skill libraries.
 
 ## Features
 
@@ -42,7 +42,7 @@ bb plugin install git:https://github.com/serjdrej/bb-plugin-skill-crib.git@^0.1.
 Editable via BB Settings or `bb plugin config skill-crib set <key> <value>`:
 
 - `command` (default `"uvx"`): runner binary (`uvx` or path to a `skill-crib` executable).
-- `packageSpec` (default `"skill-crib>=0.2.2,<0.3"`): package/wheel spec passed to `uvx --from=<spec> skill-crib` when `command` is `uvx`.
+- `packageSpec` (default `"skill-crib>=0.2.3,<0.3"`): package/wheel spec passed to `uvx --from=<spec> skill-crib` when `command` is `uvx`.
 - `requestTimeoutMs` (default `15000`): per JSON-RPC request timeout in ms.
 - `startupTimeoutMs` (default `25000`): cold worker spawn + `initialize` handshake timeout in ms.
 - `workerIdleTtlMs` (default `600000`): idle eviction TTL in ms (`0` disables TTL eviction).

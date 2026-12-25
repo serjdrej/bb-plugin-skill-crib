@@ -31,7 +31,7 @@ export function Badge({
 }
 
 export function EmptyCard({
-  icon = "Layers",
+  icon = "skill-crib/mark",
   title,
   description,
   actions,

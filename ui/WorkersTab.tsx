@@ -378,7 +378,7 @@ export function WorkersTab({
 
         {remoteHosts.length === 0 ? (
           <EmptyCard
-            icon="Layers"
+            icon="skill-crib/mark"
             title="No remote hosts enrolled"
             description="Single-machine setups run scripts directly from the local skill directory with zero mirror overhead."
           />
